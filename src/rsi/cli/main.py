@@ -206,5 +206,31 @@ def kb_inspect(
     console.print(table)
 
 
+@app.command("ui")
+def launch_ui(
+    host: str = typer.Option("127.0.0.1", "--host", help="Web UI 绑定地址"),
+    port: int = typer.Option(8080, "--port", "-p", help="Web UI 端口"),
+    no_browser: bool = typer.Option(False, "--no-browser", help="不自动打开浏览器"),
+) -> None:
+    """Launch the local Scientific RSI Web UI (Model Config + M0 5-Card Workbench + KB Inspector)."""
+    import threading
+    import webbrowser
+    import uvicorn
+    from rsi.ui.server import create_app
+
+    url = f"http://{host}:{port}"
+    console.print(
+        Panel.fit(
+            f"[bold cyan]Scientific RSI 本地 Web 工作台已启动[/bold cyan]\n"
+            f"访问地址：[bold underline]{url}[/bold underline]\n"
+            f"包含：大模型端点池与角色路由配置 · M0 5张校准卡工作台 · 四层知识库与哈希链审计",
+            border_style="cyan",
+        )
+    )
+    if not no_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    uvicorn.run(create_app(), host=host, port=port, log_level="info")
+
+
 if __name__ == "__main__":
     app()

@@ -233,11 +233,15 @@ class M0ColdStartPipeline:
         self._save_state(state)
         approval_token = f"hag_approved_{uuid4().hex[:12]}"
         anchor_ctx = CallerContext(role=ModuleRole.ANCHOR, hag_approval_token=approval_token)
+        all_vault_ids = sorted(
+            set(state.uploaded_dataset_ids)
+            | {e.dataset_id for e in self.kb.vault.list_entries(anchor_ctx)}
+        )
         charter, snap = self.kb.freeze_v0(
             anchor_ctx=anchor_ctx,
             query_raw=state.intent.query_raw,
             research_paradigm=state.intent.research_paradigm,
-            attached_dataset_ids=state.uploaded_dataset_ids,
+            attached_dataset_ids=all_vault_ids,
         )
 
         final_nodes = self.kb.t1.replay(anchor_ctx).active_nodes()
@@ -249,7 +253,7 @@ class M0ColdStartPipeline:
             final_slot_selections=state.current_slot_selections,
             applied_patches=state.applied_patches,
             revision_rounds=state.revision_rounds,
-            uploaded_dataset_ids=state.uploaded_dataset_ids,
+            uploaded_dataset_ids=all_vault_ids,
         )
         pkg = self.hag.build_calibration_package(
             ctx=anchor_ctx,

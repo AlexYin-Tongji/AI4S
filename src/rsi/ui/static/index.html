@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Scientific RSI · 科研冷启动与四层知识库工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>🧬 Scientific RSI</span>
+      <span class="pill">V2.0 · M0 + 四层知识库 T0–T3</span>
+    </div>
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="settings">⚙️ 模型与搜索配置</button>
+      <button class="tab-btn" data-tab="m0">🚀 M0 冷启动与 5 卡校准</button>
+      <button class="tab-btn" data-tab="kb">🧠 四层知识库与审计</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <!-- ==================== TAB 1: SETTINGS ==================== -->
+    <section id="tab-settings" class="panel-view active">
+      <div class="card">
+        <h2>🧭 本系统需要配置哪几个大模型？各自做什么？</h2>
+        <p class="section-sub">
+          参考 DeepSeek Harness（dsh）的「端点池 + 角色路由」设计：只需在下方端点池填一次 API Key，然后为 3 个科研角色指定对应模型即可。
+        </p>
+        <div id="role-descriptions-grid" class="grid-3"></div>
+        <div id="frozen-anchor-banner" class="anchor-banner"></div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+          <div>
+            <h2 style="margin-bottom: 2px;">1. 模型提供商端点池（Model Providers）</h2>
+            <div class="section-sub" style="margin: 0;">填写 Base URL 与 API Key，支持点击「拉取可用模型」自动获取模型列表（与 dsh 一致）。</div>
+          </div>
+          <button class="btn btn-sm" id="btn-add-provider">+ 新增自定义端点</button>
+        </div>
+        <div id="providers-list"></div>
+      </div>
+
+      <div class="card">
+        <h2>2. 三类科研角色模型路由（Role Routing）</h2>
+        <p class="section-sub">将 P-LLM、Q-LLM、Search-LLM 分别绑定到端点池中的模型。Q-LLM 可直接复用 P-LLM 的同一个端点，系统在底层自动强制隔离权限。</p>
+
+        <div class="grid-3">
+          <!-- P-LLM -->
+          <div class="role-info-card">
+            <h4><span>🧠 P-LLM 主推理大脑</span><span class="badge badge-blue">必配</span></h4>
+            <div class="field">
+              <label>提供商端点 (Provider)</label>
+              <select id="pllm-provider"></select>
+            </div>
+            <div class="field">
+              <label>模型 ID (Model)</label>
+              <input type="text" id="pllm-model" list="pllm-models-dl" placeholder="例如 deepseek-chat" />
+              <datalist id="pllm-models-dl"></datalist>
+            </div>
+            <div class="row">
+              <div class="field grow">
+                <label>温度 (Temperature)</label>
+                <input type="number" id="pllm-temp" step="0.05" min="0" max="1.5" value="0.2" />
+              </div>
+              <div class="field" style="padding-top: 18px;">
+                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                  <input type="checkbox" id="pllm-thinking" /> 开启思考模式 (Thinking)
+                </label>
+              </div>
+            </div>
+            <button class="btn btn-sm" onclick="testRole('pllm')">⚡ 测试 P-LLM 连通性</button>
+            <div id="pllm-test-msg" class="status-msg"></div>
+          </div>
+
+          <!-- Q-LLM -->
+          <div class="role-info-card">
+            <h4><span>🛡️ Q-LLM CaMeL 隔离清洗工</span><span class="badge badge-green">必配 · 无工具权限</span></h4>
+            <div class="field">
+              <label>提供商端点 (Provider)</label>
+              <select id="qllm-provider"></select>
+            </div>
+            <div class="field">
+              <label>模型 ID (Model，推荐高速高性价比)</label>
+              <input type="text" id="qllm-model" list="qllm-models-dl" placeholder="例如 deepseek-chat" />
+              <datalist id="qllm-models-dl"></datalist>
+            </div>
+            <div class="field">
+              <label>温度（建议 0.0 保证 JSON 稳定）</label>
+              <input type="number" id="qllm-temp" step="0.05" min="0" max="1.0" value="0.0" />
+            </div>
+            <div class="row">
+              <button class="btn btn-sm" id="btn-copy-pllm-to-qllm">📋 复用 P-LLM 端点</button>
+              <button class="btn btn-sm" onclick="testRole('qllm')">⚡ 测试 Q-LLM</button>
+            </div>
+            <div id="qllm-test-msg" class="status-msg"></div>
+          </div>
+
+          <!-- Search-LLM -->
+          <div class="role-info-card">
+            <h4><span>🌐 Search-LLM 原生联网搜索</span><span class="badge badge-purple">可选增强</span></h4>
+            <div class="field">
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:#f1f5f9;">
+                <input type="checkbox" id="sllm-enabled" /> 启用大模型原生联网搜索通道
+              </label>
+            </div>
+            <div class="field">
+              <label>联网协议预设 (Preset)</label>
+              <select id="sllm-preset">
+                <option value="deepseek_tools">DeepSeek 官方原生搜索 (deepseek_web_search)</option>
+                <option value="dashscope_enable_search">阿里云 DashScope / 通义千问 (enable_search)</option>
+                <option value="openai_web_search">OpenAI 联网搜索 (web_search_options)</option>
+                <option value="custom">自定义 extra_body / tools JSON</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>提供商端点 (Provider)</label>
+              <select id="sllm-provider"></select>
+            </div>
+            <div class="field">
+              <label>模型 ID (Model)</label>
+              <input type="text" id="sllm-model" list="sllm-models-dl" placeholder="例如 deepseek-chat" />
+              <datalist id="sllm-models-dl"></datalist>
+            </div>
+            <div class="field">
+              <label>自定义 extra_body JSON（仅 custom 或附加参数时填写）</label>
+              <input type="text" id="sllm-extra-body" class="mono" value="{}" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. 免费学术源与外部检索附加设置</h2>
+        <p class="section-sub">OpenAlex 与 arXiv 默认免 Key 开启，随时可用；以下为可选增强项。</p>
+        <div class="grid-3">
+          <div class="field">
+            <label>OpenAlex 礼貌池邮箱（可选，提高限速配额）</label>
+            <input type="text" id="ext-openalex-email" placeholder="researcher@example.edu" />
+          </div>
+          <div class="field">
+            <label>Tavily Web Search API Key（可选，留空保留已存）</label>
+            <input type="password" id="ext-tavily-key" placeholder="tvly-..." />
+            <div id="ext-tavily-masked" class="status-msg"></div>
+          </div>
+          <div class="field" style="padding-top: 22px;">
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:#f1f5f9;">
+              <input type="checkbox" id="ext-online-verify" /> 开启 CrossRef 在线 DOI 真实性核验
+            </label>
+          </div>
+        </div>
+        <div class="row" style="margin-top: 12px;">
+          <button class="btn btn-primary" id="btn-save-settings">💾 保存全部配置（立即生效）</button>
+          <span id="save-settings-status" class="status-msg"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: M0 WORKBENCH ==================== -->
+    <section id="tab-m0" class="panel-view">
+      <div class="card">
+        <h2>🚀 发起 M0 冷启动研究</h2>
+        <p class="section-sub">输入一句话开放科研需求，系统将自动完成：意图解构 → 三轮雪球检索与 Q-LLM 隔离清洗 → T0–T3 初稿灌装 → 交付 5 张决策卡由你校准拍板。</p>
+        <div class="row">
+          <div class="grow">
+            <input type="text" id="m0-query-input" value="我想研究影响新能源车主选择充电桩的原因有哪些，占比是多少。" placeholder="输入一句话科研需求..." />
+          </div>
+          <button class="btn btn-primary" id="btn-m0-start">🚀 启动 M0 冷启动</button>
+        </div>
+        <div class="row" style="margin-top: 10px; justify-content: space-between;">
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:#fde68a;margin:0;">
+            <input type="checkbox" id="m0-demo-mode" checked />
+            使用离线演示模式（充电桩内置语料，无需配置 API Key 即可完整体验 5 卡校准流程；配置好 Key 后取消勾选即走真实联网与大模型）
+          </label>
+          <div class="row">
+            <label style="margin:0;">切换历史项目：</label>
+            <select id="project-selector" style="width: 260px;"></select>
+            <button class="btn btn-sm" id="btn-refresh-projects">刷新</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="m0-workspace"></div>
+    </section>
+
+    <!-- ==================== TAB 3: KB INSPECTOR ==================== -->
+    <section id="tab-kb" class="panel-view">
+      <div class="card">
+        <div class="row" style="justify-content: space-between;">
+          <div>
+            <h2 style="margin-bottom: 2px;">🧠 四层知识库（T0–T3）与不可变账本审计</h2>
+            <div class="section-sub" style="margin:0;">支持验证 SHA-256 哈希链防篡改完整性、回放 T1 任意历史时刻快照，以及实测 T3 HippoRAG-2 PPR 稀疏召回。</div>
+          </div>
+          <div class="row">
+            <select id="kb-project-selector" style="width: 260px;"></select>
+            <button class="btn btn-sm btn-primary" id="btn-load-kb">加载知识库</button>
+          </div>
+        </div>
+      </div>
+      <div id="kb-workspace"></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

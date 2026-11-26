@@ -1,0 +1,913 @@
+/* Scientific RSI Local Web Workbench */
+
+let appState = {
+  settings: null,
+  projects: [],
+  currentProjectId: null,
+  currentM0: null,
+  pendingMergeIds: new Set(),
+  pendingRemoveIds: new Set(),
+  pendingBanIds: new Set(),
+  pendingAddVars: [],
+  pendingMerges: [],
+};
+
+if (window.mermaid) {
+  window.mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "loose" });
+}
+
+function toast(msg, isError = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.borderColor = isError ? "#f87171" : "#38bdf8";
+  el.style.display = "block";
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => { el.style.display = "none"; }, 4200);
+}
+
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+async function apiJson(url, options = {}) {
+  const resp = await fetch(url, {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || data.error || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+// ============================================================
+// Navigation Tabs
+// ============================================================
+document.querySelectorAll(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".panel-view").forEach((v) => v.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
+    if (btn.dataset.tab === "kb" && appState.currentProjectId) {
+      loadKBInspector(appState.currentProjectId);
+    }
+  });
+});
+
+// ============================================================
+// TAB 1: Settings (DeepSeek-Harness-style Provider Pool + Role Routing)
+// ============================================================
+async function loadSettings() {
+  const data = await apiJson("/api/settings");
+  appState.settings = data.settings;
+
+  // Render role explanation cards
+  const descGrid = document.getElementById("role-descriptions-grid");
+  descGrid.innerHTML = data.role_descriptions
+    .map(
+      (r) => `
+      <div class="role-info-card">
+        <h4><span>${escapeHtml(r.title)}</span><span class="badge badge-blue">${escapeHtml(r.badge)}</span></h4>
+        <p><strong>职责：</strong>${escapeHtml(r.purpose)}</p>
+        <p><strong>安全边界：</strong>${escapeHtml(r.security_boundary)}</p>
+        <p><strong>推荐配置：</strong>${escapeHtml(r.recommendation)}</p>
+      </div>`
+    )
+    .join("");
+  document.getElementById("frozen-anchor-banner").textContent = "🔒 " + data.frozen_anchor_summary;
+
+  renderProvidersEditor();
+  renderRoleRoutingSelectors();
+
+  // External search
+  const ext = appState.settings.external_search;
+  document.getElementById("ext-openalex-email").value = ext.openalex_email || "";
+  document.getElementById("ext-online-verify").checked = !!ext.online_citation_verify;
+  document.getElementById("ext-tavily-masked").textContent = ext.has_tavily_key
+    ? `已配置 Key：${ext.tavily_api_key_masked}`
+    : "未配置（仅使用免 Key 学术源或 Search-LLM）";
+}
+
+function renderProvidersEditor() {
+  const container = document.getElementById("providers-list");
+  const providers = appState.settings.providers;
+  container.innerHTML = providers
+    .map(
+      (p, idx) => `
+      <div class="provider-card" data-pidx="${idx}">
+        <div class="provider-header">
+          <div class="row">
+            <strong>${escapeHtml(p.display_name)}</strong>
+            <span class="badge badge-purple mono">${escapeHtml(p.provider_id)}</span>
+            ${p.has_stored_key
+              ? `<span class="badge badge-green">Key 已配置 (${escapeHtml(p.masked_key)})</span>`
+              : `<span class="badge badge-amber">未配置 Key</span>`}
+          </div>
+          <div class="row">
+            <button class="btn btn-sm" onclick="fetchModelsForProvider(${idx})">🔄 拉取可用模型</button>
+            <button class="btn btn-sm" onclick="removeProvider(${idx})">删除</button>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label>端点名称</label>
+            <input type="text" class="p-name" value="${escapeHtml(p.display_name)}" />
+          </div>
+          <div class="field">
+            <label>Base URL</label>
+            <input type="text" class="p-url mono" value="${escapeHtml(p.base_url)}" />
+          </div>
+          <div class="field">
+            <label>API Key（留空保持已存 Key，仅本地保存在 data/.credentials.json）</label>
+            <input type="password" class="p-key" placeholder="${p.has_stored_key ? '已保存，留空不修改' : '输入 sk-...'}" />
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>环境变量回退名（可选，如 DEEPSEEK_API_KEY）</label>
+            <input type="text" class="p-env mono" value="${escapeHtml(p.api_key_env || '')}" />
+          </div>
+          <div class="field">
+            <label>可用模型列表（逗号分隔，可点击右上角「拉取可用模型」自动填充）</label>
+            <input type="text" class="p-models mono" value="${escapeHtml((p.models || []).join(', '))}" />
+          </div>
+        </div>
+        <div class="status-msg p-status"></div>
+      </div>`
+    )
+    .join("");
+}
+
+function syncProvidersFromDOM() {
+  const cards = document.querySelectorAll("#providers-list .provider-card");
+  const updated = [];
+  cards.forEach((card) => {
+    const idx = Number(card.dataset.pidx);
+    const orig = appState.settings.providers[idx];
+    const models = card
+      .querySelector(".p-models")
+      .value.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    updated.push({
+      provider_id: orig.provider_id,
+      display_name: card.querySelector(".p-name").value.trim() || orig.provider_id,
+      api_protocol: orig.api_protocol || "openai-completions",
+      base_url: card.querySelector(".p-url").value.trim(),
+      api_key_env: card.querySelector(".p-env").value.trim(),
+      api_key: card.querySelector(".p-key").value.trim() || null,
+      models,
+      default_thinking: orig.default_thinking || false,
+    });
+  });
+  return updated;
+}
+
+function renderRoleRoutingSelectors() {
+  const s = appState.settings;
+  const provOptions = s.providers
+    .map((p) => `<option value="${escapeHtml(p.provider_id)}">${escapeHtml(p.display_name)} (${escapeHtml(p.provider_id)})</option>`)
+    .join("");
+
+  ["pllm", "qllm", "sllm"].forEach((prefix) => {
+    const sel = document.getElementById(`${prefix}-provider`);
+    sel.innerHTML = provOptions;
+  });
+
+  document.getElementById("pllm-provider").value = s.pllm.provider_id;
+  document.getElementById("pllm-model").value = s.pllm.model;
+  document.getElementById("pllm-temp").value = s.pllm.temperature;
+  document.getElementById("pllm-thinking").checked = !!s.pllm.enable_thinking;
+
+  document.getElementById("qllm-provider").value = s.qllm.provider_id;
+  document.getElementById("qllm-model").value = s.qllm.model;
+  document.getElementById("qllm-temp").value = s.qllm.temperature;
+
+  document.getElementById("sllm-enabled").checked = !!s.search_llm.enabled;
+  document.getElementById("sllm-preset").value = s.search_llm.preset;
+  document.getElementById("sllm-provider").value = s.search_llm.provider_id;
+  document.getElementById("sllm-model").value = s.search_llm.model;
+  document.getElementById("sllm-extra-body").value = s.search_llm.extra_body_json || "{}";
+
+  refreshModelDatalists();
+}
+
+function refreshModelDatalists() {
+  const map = new Map(appState.settings.providers.map((p) => [p.provider_id, p.models || []]));
+  ["pllm", "qllm", "sllm"].forEach((prefix) => {
+    const pid = document.getElementById(`${prefix}-provider`).value;
+    const dl = document.getElementById(`${prefix}-models-dl`);
+    dl.innerHTML = (map.get(pid) || []).map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+  });
+}
+
+["pllm", "qllm", "sllm"].forEach((prefix) => {
+  document.getElementById(`${prefix}-provider`).addEventListener("change", refreshModelDatalists);
+});
+
+document.getElementById("btn-copy-pllm-to-qllm").addEventListener("click", () => {
+  document.getElementById("qllm-provider").value = document.getElementById("pllm-provider").value;
+  document.getElementById("qllm-model").value = document.getElementById("pllm-model").value;
+  document.getElementById("qllm-temp").value = "0.0";
+  refreshModelDatalists();
+  toast("Q-LLM 已一键复用 P-LLM 的端点与模型（温度已锁定 0.0）");
+});
+
+document.getElementById("btn-add-provider").addEventListener("click", () => {
+  const pid = `custom-${Date.now().toString(36).slice(-4)}`;
+  appState.settings.providers.push({
+    provider_id: pid,
+    display_name: "自定义 OpenAI 兼容端点",
+    api_protocol: "openai-completions",
+    base_url: "https://api.example.com/v1",
+    api_key_env: "",
+    has_stored_key: false,
+    masked_key: "",
+    models: [],
+    default_thinking: false,
+  });
+  renderProvidersEditor();
+  renderRoleRoutingSelectors();
+});
+
+window.removeProvider = function (idx) {
+  if (appState.settings.providers.length <= 1) {
+    toast("至少保留一个模型提供商端点", true);
+    return;
+  }
+  appState.settings.providers.splice(idx, 1);
+  renderProvidersEditor();
+  renderRoleRoutingSelectors();
+};
+
+window.fetchModelsForProvider = async function (idx) {
+  const card = document.querySelector(`#providers-list .provider-card[data-pidx="${idx}"]`);
+  const orig = appState.settings.providers[idx];
+  const statusEl = card.querySelector(".p-status");
+  statusEl.className = "status-msg p-status";
+  statusEl.textContent = "正在调用 /models 拉取可用模型列表...";
+  try {
+    const res = await apiJson("/api/providers/fetch-models", {
+      method: "POST",
+      body: JSON.stringify({
+        provider_id: orig.provider_id,
+        base_url: card.querySelector(".p-url").value.trim(),
+        api_key: card.querySelector(".p-key").value.trim() || null,
+        api_key_env: card.querySelector(".p-env").value.trim(),
+      }),
+    });
+    if (res.ok && res.models.length > 0) {
+      card.querySelector(".p-models").value = res.models.join(", ");
+      appState.settings.providers[idx].models = res.models;
+      refreshModelDatalists();
+      statusEl.className = "status-msg p-status status-ok";
+      statusEl.textContent = `拉取成功：共发现 ${res.count} 个可用模型`;
+    } else {
+      statusEl.className = "status-msg p-status status-err";
+      statusEl.textContent = res.error || "端点未返回模型列表，可手动输入模型 ID";
+    }
+  } catch (err) {
+    statusEl.className = "status-msg p-status status-err";
+    statusEl.textContent = err.message;
+  }
+};
+
+window.testRole = async function (roleKey) {
+  const providers = syncProvidersFromDOM();
+  const pid = document.getElementById(`${roleKey}-provider`).value;
+  const model = document.getElementById(`${roleKey}-model`).value.trim();
+  const prov = providers.find((p) => p.provider_id === pid);
+  const msgEl = document.getElementById(`${roleKey}-test-msg`);
+  if (!prov || !model) {
+    msgEl.className = "status-msg status-err";
+    msgEl.textContent = "请先选择端点并填写模型 ID";
+    return;
+  }
+  msgEl.className = "status-msg";
+  msgEl.textContent = "正在测试连通性...";
+  try {
+    const res = await apiJson("/api/providers/test", {
+      method: "POST",
+      body: JSON.stringify({
+        provider_id: prov.provider_id,
+        base_url: prov.base_url,
+        model,
+        api_key: prov.api_key,
+        api_key_env: prov.api_key_env,
+        enable_thinking: roleKey === "pllm" && document.getElementById("pllm-thinking").checked,
+      }),
+    });
+    if (res.ok) {
+      msgEl.className = "status-msg status-ok";
+      msgEl.textContent = `连通成功 (${res.latency_ms}ms) · 模型: ${res.model} · 回复: ${res.reply_preview}`;
+    } else {
+      msgEl.className = "status-msg status-err";
+      msgEl.textContent = `连接失败 (${res.latency_ms}ms): ${res.error}`;
+    }
+  } catch (err) {
+    msgEl.className = "status-msg status-err";
+    msgEl.textContent = err.message;
+  }
+};
+
+document.getElementById("btn-save-settings").addEventListener("click", async () => {
+  const statusEl = document.getElementById("save-settings-status");
+  try {
+    const payload = {
+      providers: syncProvidersFromDOM(),
+      pllm: {
+        provider_id: document.getElementById("pllm-provider").value,
+        model: document.getElementById("pllm-model").value.trim(),
+        temperature: Number(document.getElementById("pllm-temp").value || 0.2),
+        enable_thinking: document.getElementById("pllm-thinking").checked,
+      },
+      qllm: {
+        provider_id: document.getElementById("qllm-provider").value,
+        model: document.getElementById("qllm-model").value.trim(),
+        temperature: Number(document.getElementById("qllm-temp").value || 0.0),
+        enable_thinking: false,
+      },
+      search_llm: {
+        enabled: document.getElementById("sllm-enabled").checked,
+        provider_id: document.getElementById("sllm-provider").value,
+        model: document.getElementById("sllm-model").value.trim(),
+        preset: document.getElementById("sllm-preset").value,
+        extra_body_json: document.getElementById("sllm-extra-body").value.trim() || "{}",
+        tools_json: "[]",
+      },
+      openalex_email: document.getElementById("ext-openalex-email").value.trim(),
+      tavily_api_key: document.getElementById("ext-tavily-key").value.trim() || null,
+      online_citation_verify: document.getElementById("ext-online-verify").checked,
+    };
+    await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    document.getElementById("ext-tavily-key").value = "";
+    await loadSettings();
+    statusEl.className = "status-msg status-ok";
+    statusEl.textContent = "已保存并立即生效！";
+    toast("模型与检索配置保存成功");
+  } catch (err) {
+    statusEl.className = "status-msg status-err";
+    statusEl.textContent = err.message;
+    toast(err.message, true);
+  }
+});
+
+// ============================================================
+// TAB 2: M0 Cold-Start & 5-Card HAG Workbench
+// ============================================================
+async function refreshProjects(selectId = null) {
+  const data = await apiJson("/api/projects");
+  appState.projects = data.projects || [];
+  const opts = appState.projects.length
+    ? appState.projects
+        .map(
+          (p) =>
+            `<option value="${escapeHtml(p.project_id)}">[${escapeHtml(p.status)}] ${escapeHtml(p.project_id)} · ${escapeHtml(p.query_raw.slice(0, 24))}</option>`
+        )
+        .join("")
+    : `<option value="">（暂无项目，请先启动 M0 冷启动）</option>`;
+
+  document.getElementById("project-selector").innerHTML = opts;
+  document.getElementById("kb-project-selector").innerHTML = opts;
+
+  const target = selectId || appState.currentProjectId || (appState.projects[0]?.project_id ?? null);
+  if (target) {
+    document.getElementById("project-selector").value = target;
+    document.getElementById("kb-project-selector").value = target;
+    appState.currentProjectId = target;
+  }
+}
+
+document.getElementById("btn-refresh-projects").addEventListener("click", () => refreshProjects());
+document.getElementById("project-selector").addEventListener("change", (e) => {
+  if (e.target.value) loadProjectM0(e.target.value);
+});
+
+document.getElementById("btn-m0-start").addEventListener("click", async () => {
+  const btn = document.getElementById("btn-m0-start");
+  const queryRaw = document.getElementById("m0-query-input").value.trim();
+  const demoMode = document.getElementById("m0-demo-mode").checked;
+  if (!queryRaw) return toast("请输入一句话科研需求", true);
+
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在执行 M0-1 ~ M0-3（检索与 Q-LLM 清洗中）...";
+  try {
+    const res = await apiJson("/api/m0/start", {
+      method: "POST",
+      body: JSON.stringify({ query_raw: queryRaw, demo_mode: demoMode }),
+    });
+    resetPendingEdits();
+    appState.currentProjectId = res.project_id;
+    appState.currentM0 = { ...res, demo_mode: demoMode };
+    await refreshProjects(res.project_id);
+    await renderM0Workspace();
+    toast(`M0 冷启动完成！项目 ${res.project_id} 等待 HAG 校准`);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🚀 启动 M0 冷启动";
+  }
+});
+
+function resetPendingEdits() {
+  appState.pendingMergeIds = new Set();
+  appState.pendingRemoveIds = new Set();
+  appState.pendingBanIds = new Set();
+  appState.pendingAddVars = [];
+  appState.pendingMerges = [];
+}
+
+async function loadProjectM0(projectId) {
+  try {
+    const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/m0`);
+    resetPendingEdits();
+    appState.currentProjectId = projectId;
+    appState.currentM0 = data;
+    await renderM0Workspace();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function renderM0Workspace() {
+  const root = document.getElementById("m0-workspace");
+  const m0 = appState.currentM0;
+  if (!m0) {
+    root.innerHTML = `<div class="card"><p class="section-sub">尚未加载项目。点击上方「🚀 启动 M0 冷启动」即可开始。</p></div>`;
+    return;
+  }
+  const pkg = m0.calibration_package;
+  const isLocked = m0.status !== "AWAITING_HAG";
+
+  let bannerHtml = "";
+  if (m0.status === "APPROVED_READY_FOR_M1" && m0.charter) {
+    const diff = m0.alignment_diff || {};
+    bannerHtml = `
+      <div class="card" style="border-color: var(--green); background: rgba(52,211,153,0.08);">
+        <h3 style="color: var(--green);">✅ M0 校准已通过 · KB_v0 已冻结，随时进入 M1 内环</h3>
+        <div class="grid-3 mono">
+          <div>Charter Hash: ${escapeHtml(m0.charter.charter_hash.slice(0, 26))}...</div>
+          <div>KB_v0 Hash: ${escapeHtml(m0.charter.kb_v0_hash.slice(0, 26))}...</div>
+          <div>M0_Alignment_F1: <strong>${diff.alignment_f1 ?? '-'}</strong>（修订 ${diff.revision_rounds ?? 0} 轮）</div>
+        </div>
+        <div style="margin-top: 8px; font-size: 13px; color: #cbd5e1;">
+          新增变量: ${escapeHtml((diff.v_add || []).join(", ") || "无")} ·
+          合并变量: ${escapeHtml((diff.v_merge || []).map((m) => `${m.merged_from.join("+")}→${m.merged_into}`).join("; ") || "无")} ·
+          剔除信源: ${escapeHtml((diff.s_ban || []).length)} 条 ·
+          挂载私数: ${escapeHtml((diff.s_upload || []).length)} 份
+        </div>
+      </div>`;
+  } else if (m0.status === "STOPPED_WITH_REPORT") {
+    bannerHtml = `
+      <div class="card" style="border-color: var(--amber);">
+        <h3 style="color: var(--amber);">📄 已按 HAG STOP 路径生成《探索性证据综合报告》</h3>
+        <div class="pre-box">${escapeHtml(m0.exploratory_report_md || "")}</div>
+      </div>`;
+  }
+
+  // Card 1: Scope & Slots
+  const slotsHtml = pkg.card1_scope.ambiguity_slots
+    .map((slot) => {
+      const cur = pkg.card1_scope.current_slot_selections[slot.slot_id] || slot.default_for_draft;
+      const radios = slot.candidate_options
+        .map(
+          (opt, i) => `
+          <label style="display:flex;align-items:center;gap:6px;color:#e2e8f0;font-weight:400;margin:4px 0;cursor:pointer;">
+            <input type="radio" name="slot-${escapeHtml(slot.slot_id)}" value="${escapeHtml(opt)}" ${cur === opt ? "checked" : ""} ${isLocked ? "disabled" : ""} />
+            ${escapeHtml(opt)}
+          </label>`
+        )
+        .join("");
+      return `
+        <div class="route-box">
+          <strong>${escapeHtml(slot.question)}</strong> <span class="badge badge-blue mono">${escapeHtml(slot.slot_id)}</span>
+          <div style="margin-top:6px;">${radios}</div>
+          <input type="text" class="slot-custom" data-slot="${escapeHtml(slot.slot_id)}" value="${escapeHtml(cur)}" ${isLocked ? "disabled" : ""} placeholder="或直接输入自定义口径..." style="margin-top:6px;" />
+        </div>`;
+    })
+    .join("");
+
+  // Card 2: T0 Axioms & Definitions
+  const t0Html = `
+    <div class="grid-2">
+      <div>
+        <h4>数学守恒与硬核公理</h4>
+        ${pkg.card2_t0.axioms
+          .map(
+            (a) =>
+              `<div class="route-box"><strong>${escapeHtml(a.name)}</strong> <span class="badge badge-amber">${escapeHtml(a.status)}</span><div class="mono" style="margin-top:4px;color:var(--primary);">${escapeHtml(a.expression)}</div><div style="color:var(--muted);font-size:12px;">${escapeHtml(a.description)}</div></div>`
+          )
+          .join("")}
+      </div>
+      <div>
+        <h4>指标操作化口径定义</h4>
+        ${pkg.card2_t0.operational_definitions
+          .map(
+            (d) =>
+              `<div class="route-box"><strong>${escapeHtml(d.target_construct)} · ${escapeHtml(d.metric_name)}</strong><div class="mono" style="margin-top:4px;color:var(--green);">${escapeHtml(d.mathematical_formula)}</div><div style="color:var(--muted);font-size:12px;">实证通道：${escapeHtml(d.empirical_channel)}</div></div>`
+          )
+          .join("")}
+      </div>
+    </div>`;
+
+  // Card 3: T1 Skeleton + Mermaid + Variable Merge/Add/Remove
+  const nodeRows = pkg.card3_t1.nodes
+    .map(
+      (n) => `
+      <tr>
+        <td><input type="checkbox" class="chk-merge-node" value="${escapeHtml(n.node_id)}" ${isLocked || n.role === "outcome" ? "disabled" : ""} /></td>
+        <td class="mono">${escapeHtml(n.node_id)}</td>
+        <td><strong>${escapeHtml(n.name)}</strong></td>
+        <td><span class="badge ${n.role === "outcome" ? "badge-purple" : n.role === "latent_moderator" ? "badge-amber" : "badge-blue"}">${escapeHtml(n.role)}</span></td>
+        <td class="mono">${escapeHtml(n.origin)}</td>
+        <td>${!isLocked && n.role !== "outcome" ? `<button class="btn btn-sm" onclick="toggleRemoveVar('${escapeHtml(n.node_id)}')">${appState.pendingRemoveIds.has(n.node_id) ? "撤销删除" : "标记删除"}</button>` : "-"}</td>
+      </tr>`
+    )
+    .join("");
+
+  const edgeRows = pkg.card3_t1.edges
+    .map(
+      (e) => `
+      <tr>
+        <td>${escapeHtml(e.source_name)} → ${escapeHtml(e.target_name)}</td>
+        <td class="mono"><span class="badge badge-amber">${escapeHtml(e.pag_endpoint)}</span></td>
+        <td><span class="meter"><span class="meter-fill" style="width:${Math.round(e.uncertainty_u * 100)}%"></span></span>${e.uncertainty_u.toFixed(2)}</td>
+        <td>${e.conflict_score.toFixed(2)}</td>
+        <td>${e.w_lit_post.toFixed(2)}</td>
+      </tr>`
+    )
+    .join("");
+
+  // Card 4: T2 Conflicts & Routes
+  const conflictsHtml = pkg.card4_t2.open_conflicts.length
+    ? pkg.card4_t2.open_conflicts
+        .map(
+          (c) => `
+          <div class="conflict-box">
+            <strong>⚠️ ${escapeHtml(c.factor_or_edge)}</strong>
+            ${c.spread != null ? `<span class="badge badge-red">极差 ${(c.spread * 100).toFixed(1)}%</span>` : ""}
+            <div>${escapeHtml(c.summary)}</div>
+            <div style="font-size:12px;color:#fca5a5;margin-top:4px;">疑似调节/混杂因子：${escapeHtml((c.suspected_moderators || []).join(", ") || "待探索")}</div>
+          </div>`
+        )
+        .join("")
+    : `<p class="section-sub">暂未检测到显著定量分歧（极差 > 15%）。</p>`;
+
+  const routesHtml = pkg.card4_t2.modeling_routes
+    .map(
+      (r) => `
+      <div class="route-box">
+        <strong>${escapeHtml(r.title)}</strong> <span class="badge badge-blue">${escapeHtml(r.model_family)}</span> <span class="badge badge-purple">${escapeHtml(r.required_channel)}</span>
+        <div style="margin-top:4px;">${escapeHtml(r.description)}</div>
+      </div>`
+    )
+    .join("");
+
+  // Card 5: T3 Sources + Private Data Upload
+  const sourceRows = pkg.card5_t3.top_sources
+    .map(
+      (s) => `
+      <tr>
+        <td>${!isLocked ? `<input type="checkbox" class="chk-ban-src" value="${escapeHtml(s.source_id)}" ${appState.pendingBanIds.has(s.source_id) ? "checked" : ""} />` : ""}</td>
+        <td class="mono">${escapeHtml(s.source_id)}</td>
+        <td>${escapeHtml(s.title)} <span style="color:var(--muted);">(${s.pub_year})</span></td>
+        <td><span class="badge ${s.grade === "MEDIA_OPINION" ? "badge-red" : "badge-blue"}">${escapeHtml(s.grade)}</span></td>
+        <td>${s.ess_single.toFixed(2)}</td>
+        <td><span class="badge ${s.verification_status === "FAILED" ? "badge-red" : "badge-green"}">${escapeHtml(s.verification_status)}</span></td>
+      </tr>`
+    )
+    .join("");
+
+  const vaultListHtml = pkg.card5_t3.mounted_private_datasets.length
+    ? pkg.card5_t3.mounted_private_datasets
+        .map(
+          (v) =>
+            `<div class="route-box mono">📦 ${escapeHtml(v.dataset_id)} · ${escapeHtml(v.original_filename)} · ${v.row_count ?? "?"} 行 · 列: [${escapeHtml((v.columns || []).join(", "))}] · ${escapeHtml(v.sha256.slice(0, 22))}...</div>`
+        )
+        .join("")
+    : `<div class="section-sub">尚未挂载私有数据文件。</div>`;
+
+  const footerHtml = isLocked
+    ? ""
+    : `
+      <div class="hag-footer">
+        <div class="row" style="justify-content: space-between;">
+          <div class="grow">
+            <input type="text" id="hag-delta-queries" placeholder="若选 REVISE，可输入增量补检查询词（分号分隔，如：停车费 综合费用 bundled cost）" />
+          </div>
+          <div class="row">
+            <button class="btn btn-amber" onclick="submitHAG('REVISE')">🔄 REVISE 增量补检</button>
+            <button class="btn btn-green" onclick="submitHAG('APPROVE')">✅ APPROVE 冻结 KB_v0 进 M1</button>
+            <button class="btn btn-red" onclick="submitHAG('STOP')">📄 STOP 导出探索报告</button>
+          </div>
+        </div>
+        <div id="hag-pending-summary" style="font-size:12px;color:var(--muted);margin-top:6px;"></div>
+      </div>`;
+
+  root.innerHTML = `
+    ${bannerHtml}
+    <div class="card">
+      <h3>卡片 1：口径与边界确认卡 <span class="badge badge-blue">${escapeHtml(pkg.card1_scope.research_paradigm)}</span> <span class="badge badge-purple">第 ${pkg.revision_round} 轮校准</span></h3>
+      ${slotsHtml}
+    </div>
+
+    <div class="card">
+      <h3>卡片 2：T0 硬核约束与口径卡</h3>
+      ${t0Html}
+    </div>
+
+    <div class="card">
+      <h3>卡片 3：T1 初始因素图谱与无知/冲突热力图（全边强守 u ≥ 0.50，禁写确定因果 -&gt;）</h3>
+      <div class="mermaid-box"><div class="mermaid" id="m0-mermaid">${escapeHtml(pkg.card3_t1.mermaid_graph)}</div></div>
+      ${
+        !isLocked
+          ? `<div class="route-box">
+              <div class="row">
+                <strong>变量编辑（先在下方勾选要合并的变量）：</strong>
+                <input type="text" id="merge-new-id" placeholder="新ID (如 total_cost)" style="width:160px;" />
+                <input type="text" id="merge-new-name" placeholder="新名称 (如 综合费用)" style="width:160px;" />
+                <button class="btn btn-sm btn-primary" onclick="queueMerge()">合并勾选变量</button>
+                <span style="color:var(--border);">|</span>
+                <input type="text" id="add-var-id" placeholder="新增变量ID (如 soc_urgency)" style="width:170px;" />
+                <input type="text" id="add-var-name" placeholder="新增变量名称" style="width:150px;" />
+                <button class="btn btn-sm" onclick="queueAddVar()">+ 新增变量</button>
+              </div>
+            </div>`
+          : ""
+      }
+      <div class="grid-2">
+        <div>
+          <h4>候选变量节点</h4>
+          <table><thead><tr><th>选</th><th>ID</th><th>名称</th><th>角色</th><th>来源</th><th>操作</th></tr></thead><tbody>${nodeRows}</tbody></table>
+        </div>
+        <div>
+          <h4>骨架边热力图（PAG 端点 / 无知度 u / 冲突度）</h4>
+          <table><thead><tr><th>边</th><th>端点</th><th>无知度 u</th><th>冲突</th><th>文献权重</th></tr></thead><tbody>${edgeRows}</tbody></table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>卡片 4：T2 文献分歧与可选实证路线卡（M0 严禁锁预注册哈希）</h3>
+      <div class="grid-2">
+        <div><h4>识别到的关键文献分歧</h4>${conflictsHtml}</div>
+        <div><h4>可选实证建模路线草案</h4>${routesHtml}</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>卡片 5：T3 信源分级清单与只读私有数据上传（有效信源：${pkg.card5_t3.total_active_sources}）</h3>
+      <table><thead><tr><th>剔除</th><th>Source ID</th><th>标题</th><th>GRADE</th><th>ESS</th><th>核验</th></tr></thead><tbody>${sourceRows}</tbody></table>
+      <div style="margin-top:14px;">
+        <h4>上传自有调研/订单数据至只读数据卷（自动计算 SHA-256 与列剖面）</h4>
+        ${
+          !isLocked
+            ? `<div class="row" style="margin-bottom:10px;">
+                <input type="file" id="vault-file-input" accept=".csv,.json" style="width:320px;" />
+                <button class="btn btn-sm btn-primary" onclick="uploadVaultFile()">📤 上传挂载至只读卷</button>
+              </div>`
+            : ""
+        }
+        ${vaultListHtml}
+      </div>
+    </div>
+    ${footerHtml}
+  `;
+
+  // Sync radio buttons to custom input boxes
+  root.querySelectorAll('input[type="radio"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      const slotId = radio.name.replace("slot-", "");
+      const inp = root.querySelector(`.slot-custom[data-slot="${slotId}"]`);
+      if (inp) inp.value = radio.value;
+    });
+  });
+
+  root.querySelectorAll(".chk-ban-src").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      if (chk.checked) appState.pendingBanIds.add(chk.value);
+      else appState.pendingBanIds.delete(chk.value);
+      updatePendingSummary();
+    });
+  });
+
+  updatePendingSummary();
+
+  if (window.mermaid) {
+    try {
+      await window.mermaid.run({ nodes: [document.getElementById("m0-mermaid")] });
+    } catch (_) {}
+  }
+}
+
+function updatePendingSummary() {
+  const el = document.getElementById("hag-pending-summary");
+  if (!el) return;
+  const parts = [];
+  if (appState.pendingMerges.length)
+    parts.push(`待合并：${appState.pendingMerges.map((m) => `${m.source_node_ids.join("+")}→${m.new_name}`).join("；")}`);
+  if (appState.pendingAddVars.length)
+    parts.push(`待新增：${appState.pendingAddVars.map((v) => v.name).join("、")}`);
+  if (appState.pendingRemoveIds.size)
+    parts.push(`待删除：${Array.from(appState.pendingRemoveIds).join("、")}`);
+  if (appState.pendingBanIds.size)
+    parts.push(`待剔除信源：${appState.pendingBanIds.size} 条`);
+  el.textContent = parts.length ? "已暂存校准操作 → " + parts.join(" | ") : "提示：确认上方 5 张卡片后，点击 REVISE / APPROVE / STOP 提交。";
+}
+
+window.queueMerge = function () {
+  const checked = Array.from(document.querySelectorAll(".chk-merge-node:checked")).map((c) => c.value);
+  const newId = document.getElementById("merge-new-id").value.trim();
+  const newName = document.getElementById("merge-new-name").value.trim();
+  if (checked.length < 2) return toast("请至少勾选 2 个要合并的变量", true);
+  if (!newId || !newName) return toast("请填写合并后的新变量 ID 和名称", true);
+  appState.pendingMerges.push({ source_node_ids: checked, new_node_id: newId, new_name: newName, description: `合并自 ${checked.join(", ")}` });
+  document.getElementById("merge-new-id").value = "";
+  document.getElementById("merge-new-name").value = "";
+  updatePendingSummary();
+  toast(`已添加合并指令：${checked.join(" + ")} → ${newName}`);
+};
+
+window.queueAddVar = function () {
+  const nid = document.getElementById("add-var-id").value.trim();
+  const nname = document.getElementById("add-var-name").value.trim();
+  if (!nid || !nname) return toast("请填写新增变量的 ID 与名称", true);
+  appState.pendingAddVars.push({ node_id: nid, name: nname, role: "observable", origin: "HUMAN_HAG" });
+  document.getElementById("add-var-id").value = "";
+  document.getElementById("add-var-name").value = "";
+  updatePendingSummary();
+  toast(`已暂存新增变量：${nname}`);
+};
+
+window.toggleRemoveVar = function (nid) {
+  if (appState.pendingRemoveIds.has(nid)) appState.pendingRemoveIds.delete(nid);
+  else appState.pendingRemoveIds.add(nid);
+  renderM0Workspace();
+};
+
+window.uploadVaultFile = async function () {
+  const inp = document.getElementById("vault-file-input");
+  if (!inp.files || !inp.files.length) return toast("请先选择 CSV 或 JSON 文件", true);
+  const fd = new FormData();
+  fd.append("file", inp.files[0]);
+  try {
+    const resp = await fetch(`/api/projects/${encodeURIComponent(appState.currentProjectId)}/vault/upload`, {
+      method: "POST",
+      body: fd,
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "上传失败");
+    toast(`已挂载只读数据卷：${data.entry.original_filename}（${data.entry.row_count ?? "?"} 行）`);
+    await loadProjectM0(appState.currentProjectId);
+  } catch (err) {
+    toast(err.message, true);
+  }
+};
+
+window.submitHAG = async function (decision) {
+  const selectedSlots = {};
+  document.querySelectorAll(".slot-custom").forEach((inp) => {
+    if (inp.value.trim()) selectedSlots[inp.dataset.slot] = inp.value.trim();
+  });
+  const deltaRaw = (document.getElementById("hag-delta-queries")?.value || "").trim();
+  const deltaQueries = deltaRaw ? deltaRaw.split(/[;；]/).map((s) => s.trim()).filter(Boolean) : [];
+
+  const patch = {
+    decision,
+    selected_slots: selectedSlots,
+    add_variables: appState.pendingAddVars,
+    remove_variable_ids: Array.from(appState.pendingRemoveIds),
+    merge_instructions: appState.pendingMerges,
+    ban_source_ids: Array.from(appState.pendingBanIds),
+    delta_search_queries: deltaQueries,
+  };
+
+  try {
+    const res = await apiJson(`/api/projects/${encodeURIComponent(appState.currentProjectId)}/m0/feedback`, {
+      method: "POST",
+      body: JSON.stringify({ patch, demo_mode: !!appState.currentM0.demo_mode }),
+    });
+    resetPendingEdits();
+    appState.currentM0 = { ...res, demo_mode: appState.currentM0.demo_mode };
+    await refreshProjects(appState.currentProjectId);
+    await renderM0Workspace();
+    toast(`HAG 操作 ${decision} 执行完成！`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+};
+
+// ============================================================
+// TAB 3: KB Inspector, Bitemporal Replay & HippoRAG-2 Recall
+// ============================================================
+document.getElementById("btn-load-kb").addEventListener("click", () => {
+  const pid = document.getElementById("kb-project-selector").value;
+  if (pid) loadKBInspector(pid);
+});
+
+async function loadKBInspector(projectId, upToSeq = null) {
+  const qs = upToSeq ? `?t1_up_to_seq=${upToSeq}` : "";
+  const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/kb${qs}`);
+  const root = document.getElementById("kb-workspace");
+
+  const ok = data.ledger_integrity.ok;
+  const timelineOpts = data.t1_timeline
+    .map(
+      (e) =>
+        `<option value="${e.seq}" ${data.t1_replayed_seq === e.seq ? "selected" : ""}>seq #${e.seq} · ${escapeHtml(e.actor_role)} · ${escapeHtml(e.event_type)}</option>`
+    )
+    .join("");
+
+  root.innerHTML = `
+    <div class="card" style="border-color:${ok ? "var(--green)" : "var(--red)"};">
+      <div class="row" style="justify-content:space-between;">
+        <div>
+          <strong>${ok ? "🔒 不可变哈希链完整性校验：PASS" : "🚨 哈希链被篡改！"}</strong>
+          <span class="mono" style="margin-left:10px;color:var(--muted);">总事件数：${data.ledger_integrity.total_events} · Head: ${escapeHtml(data.ledger_integrity.head_hash.slice(0, 24))}...</span>
+        </div>
+        <span class="badge ${data.t0.locked ? "badge-green" : "badge-amber"}">T0 ${data.t0.locked ? "已锁定 (LOCKED)" : "草案 (DRAFT)"}</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <h3 style="margin:0;">T1 实证因果图 · 双时态事件回放</h3>
+        <div class="row">
+          <label style="margin:0;">回放至历史事件：</label>
+          <select id="kb-seq-select" style="width:320px;">${timelineOpts}</select>
+        </div>
+      </div>
+      <div class="mermaid-box"><div class="mermaid" id="kb-mermaid">${escapeHtml(data.t1.mermaid)}</div></div>
+      <div class="mono" style="color:var(--muted);">活跃节点：${data.t1.active_nodes.length} · 活跃边：${data.t1.active_edges.length} · 参数占比簇：${data.t1.active_clusters.length}</div>
+    </div>
+
+    <div class="card">
+      <h3>T3 外部文献冷池 · HippoRAG-2 PPR 稀疏按需召回测试（文献总数：${data.t3.sources.length}）</h3>
+      <div class="row" style="margin-bottom:10px;">
+        <input type="text" id="t3-recall-query" class="grow" value="网约车 私家车 电价 异质性" placeholder="输入检索问题测试 HippoRAG-2 实体-段落图 PPR 稀疏召回..." />
+        <button class="btn btn-primary btn-sm" onclick="runT3Recall('${escapeHtml(projectId)}')">🔍 执行稀疏 Top-5 召回</button>
+      </div>
+      <div id="t3-recall-results"></div>
+    </div>
+  `;
+
+  document.getElementById("kb-seq-select")?.addEventListener("change", (e) => {
+    loadKBInspector(projectId, Number(e.target.value));
+  });
+
+  if (window.mermaid) {
+    try {
+      await window.mermaid.run({ nodes: [document.getElementById("kb-mermaid")] });
+    } catch (_) {}
+  }
+}
+
+window.runT3Recall = async function (projectId) {
+  const q = document.getElementById("t3-recall-query").value.trim();
+  if (!q) return;
+  const out = document.getElementById("t3-recall-results");
+  out.textContent = "召回中...";
+  try {
+    const res = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/t3/recall`, {
+      method: "POST",
+      body: JSON.stringify({ query: q, top_k: 5 }),
+    });
+    if (!res.results.length) {
+      out.innerHTML = `<p class="section-sub">无匹配结果</p>`;
+      return;
+    }
+    out.innerHTML = res.results
+      .map(
+        (r, i) => `
+        <div class="route-box">
+          <strong>#${i + 1} ${escapeHtml(r.source.title)}</strong>
+          <span class="badge badge-blue">总分 ${r.score.toFixed(3)}</span>
+          <span class="badge badge-purple mono">PPR=${r.score_breakdown.ppr} · Lex=${r.score_breakdown.lexical} · GRADE=${r.score_breakdown.grade_bonus}</span>
+          <div style="font-size:12px;color:var(--muted);margin-top:4px;">${escapeHtml(r.source.abstract_summary)}</div>
+        </div>`
+      )
+      .join("");
+  } catch (err) {
+    out.innerHTML = `<span class="status-err">${escapeHtml(err.message)}</span>`;
+  }
+};
+
+// Boot
+(async function init() {
+  try {
+    await loadSettings();
+    await refreshProjects();
+    if (appState.currentProjectId) {
+      await loadProjectM0(appState.currentProjectId);
+    }
+  } catch (err) {
+    toast(`初始化失败: ${err.message}`, true);
+  }
+})();

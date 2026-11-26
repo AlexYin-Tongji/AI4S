@@ -1,0 +1,397 @@
+"""FastAPI backend powering the Scientific RSI Local Web UI."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from uuid import uuid4
+
+import httpx
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from rsi.config import RSISettings
+from rsi.evolve import MetaTraceStore
+from rsi.kb.manager import KnowledgeBase
+from rsi.llm.providers import LLMMessage, OpenAICompatibleProvider
+from rsi.m0.pipeline import M0ColdStartPipeline
+from rsi.m0.schemas import HumanRevisionPatch
+from rsi.types import CallerContext, ModuleRole
+from rsi.ui.demo_mock import build_demo_gateway_and_router
+from rsi.ui.settings_store import (
+    LLM_ROLE_DESCRIPTIONS,
+    SettingsStore,
+    UISettingsUpdatePayload,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class FetchModelsRequest(BaseModel):
+    provider_id: str
+    base_url: str
+    api_key: Optional[str] = None
+    api_key_env: str = ""
+
+
+class TestProviderRequest(BaseModel):
+    provider_id: str
+    base_url: str
+    model: str
+    api_key: Optional[str] = None
+    api_key_env: str = ""
+    enable_thinking: bool = False
+
+
+class M0StartRequest(BaseModel):
+    query_raw: str
+    project_id: Optional[str] = None
+    demo_mode: bool = False
+
+
+class M0FeedbackRequest(BaseModel):
+    patch: HumanRevisionPatch
+    demo_mode: bool = False
+
+
+class T3RecallRequest(BaseModel):
+    query: str
+    top_k: int = Field(default=5, ge=1, le=10)
+
+
+def create_app(data_dir: Optional[Path] = None) -> FastAPI:
+    base_settings = RSISettings()
+    effective_data_dir = data_dir or base_settings.data_dir
+    store = SettingsStore(data_dir=effective_data_dir, env_settings=base_settings)
+
+    app = FastAPI(title="Scientific RSI Workbench", version="0.1.0")
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    def _project_meta_path(project_id: str) -> Path:
+        return effective_data_dir / "projects" / project_id / "ui_meta.json"
+
+    def _build_pipeline(project_id: str, demo_mode: bool) -> M0ColdStartPipeline:
+        runtime = store.to_runtime_rsi_settings()
+        if demo_mode:
+            gw, router = build_demo_gateway_and_router()
+            return M0ColdStartPipeline.from_settings(
+                runtime, project_id=project_id, llm=gw, search_router=router
+            )
+        if not runtime.pllm_api_key and "127.0.0.1" not in runtime.pllm_base_url and "localhost" not in runtime.pllm_base_url:
+            raise HTTPException(
+                status_code=400,
+                detail="尚未配置 P-LLM 的 API Key。请先在「模型与搜索配置」页面填写 API Key 并保存，或勾选「离线演示模式」体验。",
+            )
+        return M0ColdStartPipeline.from_settings(runtime, project_id=project_id)
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    # ============================================================
+    # 1. Settings & DeepSeek-Harness-style Provider Pool Endpoints
+    # ============================================================
+    @app.get("/api/settings")
+    async def get_settings() -> Dict[str, Any]:
+        state = store.load_state()
+        return {
+            "settings": state.model_dump(mode="json"),
+            "role_descriptions": LLM_ROLE_DESCRIPTIONS,
+            "frozen_anchor_summary": (
+                "以下组件不依赖大模型，由冻结外部锚点（确定性 Python/SciPy）严格执行："
+                "主观逻辑观点元组、5态因果 PAG 投影、分离存储 rMAP 矩匹配、GRADE→ESS 封顶、"
+                "DOI/arXiv 真实性核验、CaMeL 权限拦截与 SHA-256 哈希链账本。"
+            ),
+        }
+
+    @app.put("/api/settings")
+    async def update_settings(payload: UISettingsUpdatePayload) -> Dict[str, Any]:
+        updated = store.save_state(payload)
+        return {"ok": True, "settings": updated.model_dump(mode="json")}
+
+    @app.post("/api/providers/fetch-models")
+    async def fetch_provider_models(req: FetchModelsRequest) -> Dict[str, Any]:
+        """DeepSeek-Harness-style 'Fetch available models' against OpenAI-compatible /models endpoint."""
+        api_key = (
+            req.api_key.strip()
+            if req.api_key and req.api_key.strip()
+            else store.resolve_provider_api_key(req.provider_id, req.api_key_env)
+        )
+        base = req.base_url.rstrip("/")
+        url = f"{base}/models" if base.endswith("/v1") or "compatible-mode" in base else f"{base}/v1/models"
+        headers: Dict[str, str] = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code != 200 and url.endswith("/v1/models"):
+                    # Fallback for providers hosting /models directly under base_url
+                    resp = await client.get(f"{base}/models", headers=headers)
+                resp.raise_for_status()
+                body = resp.json()
+            models = sorted(
+                {str(m["id"]) for m in body.get("data", []) if isinstance(m, dict) and m.get("id")}
+            )
+            return {"ok": True, "models": models, "count": len(models)}
+        except Exception as exc:
+            return {"ok": False, "models": [], "error": f"拉取模型列表失败：{exc}"}
+
+    @app.post("/api/providers/test")
+    async def test_provider_connection(req: TestProviderRequest) -> Dict[str, Any]:
+        api_key = (
+            req.api_key.strip()
+            if req.api_key and req.api_key.strip()
+            else store.resolve_provider_api_key(req.provider_id, req.api_key_env)
+        )
+        provider = OpenAICompatibleProvider(
+            api_key=api_key,
+            base_url=req.base_url.strip(),
+            model=req.model.strip(),
+            timeout_seconds=25.0,
+        )
+        extra = {"thinking": {"type": "enabled"}} if req.enable_thinking else None
+        t0 = time.perf_counter()
+        try:
+            resp = await provider.complete(
+                messages=[LLMMessage(role="user", content="Reply with OK only.")],
+                temperature=0.0,
+                extra_body=extra,
+            )
+            ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "ok": True,
+                "latency_ms": ms,
+                "model": resp.model,
+                "reply_preview": resp.content[:80],
+            }
+        except Exception as exc:
+            ms = int((time.perf_counter() - t0) * 1000)
+            return {"ok": False, "latency_ms": ms, "error": str(exc)}
+
+    # ============================================================
+    # 2. Projects & M0 Cold-Start Workbench Endpoints
+    # ============================================================
+    @app.get("/api/projects")
+    async def list_projects() -> Dict[str, Any]:
+        projects_root = effective_data_dir / "projects"
+        if not projects_root.exists():
+            return {"projects": []}
+        items: List[Dict[str, Any]] = []
+        anchor_ctx = CallerContext(role=ModuleRole.ANCHOR)
+        for pdir in sorted(projects_root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if not pdir.is_dir():
+                continue
+            pid = pdir.name
+            session_file = pdir / "m0_session.json"
+            if not session_file.exists():
+                continue
+            try:
+                sess = json.loads(session_file.read_text(encoding="utf-8"))
+                kb = KnowledgeBase(pid, pdir)
+                locked = kb.t0.is_locked()
+                report_exists = (pdir / "exploratory_evidence_report.md").exists()
+                meta = (
+                    json.loads(_project_meta_path(pid).read_text(encoding="utf-8"))
+                    if _project_meta_path(pid).exists()
+                    else {}
+                )
+                status = (
+                    "APPROVED_READY_FOR_M1"
+                    if locked
+                    else ("STOPPED_WITH_REPORT" if report_exists else "AWAITING_HAG")
+                )
+                items.append(
+                    {
+                        "project_id": pid,
+                        "query_raw": sess.get("intent", {}).get("query_raw", ""),
+                        "paradigm": sess.get("intent", {}).get("research_paradigm", ""),
+                        "revision_rounds": sess.get("revision_rounds", 0),
+                        "status": status,
+                        "demo_mode": bool(meta.get("demo_mode", False)),
+                        "sources_count": len(kb.t3.list_sources(anchor_ctx, include_banned=False)),
+                    }
+                )
+            except Exception:
+                continue
+        return {"projects": items}
+
+    @app.post("/api/m0/start")
+    async def m0_start(req: M0StartRequest) -> Dict[str, Any]:
+        if not req.query_raw.strip():
+            raise HTTPException(status_code=400, detail="请输入一句话科研需求")
+        pid = req.project_id or f"proj_{uuid4().hex[:8]}"
+        pipeline = _build_pipeline(pid, demo_mode=req.demo_mode)
+        try:
+            result = await pipeline.start(req.query_raw.strip())
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"M0 冷启动执行失败：{exc}") from exc
+
+        _project_meta_path(pid).write_text(
+            json.dumps({"demo_mode": req.demo_mode}, ensure_ascii=False), encoding="utf-8"
+        )
+        return result.model_dump(mode="json")
+
+    @app.get("/api/projects/{project_id}/m0")
+    async def get_project_m0(project_id: str) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        session_file = pdir / "m0_session.json"
+        if not session_file.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+
+        meta = (
+            json.loads(_project_meta_path(project_id).read_text(encoding="utf-8"))
+            if _project_meta_path(project_id).exists()
+            else {}
+        )
+        demo_mode = bool(meta.get("demo_mode", False))
+        # Build lightweight pipeline (using mock LLM just for read-only HAG package construction)
+        gw, router = build_demo_gateway_and_router()
+        pipeline = M0ColdStartPipeline.from_settings(
+            store.to_runtime_rsi_settings(), project_id=project_id, llm=gw, search_router=router
+        )
+        state = pipeline._load_state()
+        anchor_ctx = CallerContext(role=ModuleRole.ANCHOR)
+        pkg = pipeline.hag.build_calibration_package(
+            ctx=anchor_ctx,
+            kb=pipeline.kb,
+            intent=state.intent,
+            slot_selections=state.current_slot_selections,
+            revision_round=state.revision_rounds,
+        )
+        charter = pipeline.kb.t0.get_charter(anchor_ctx)
+        snap = pipeline.kb.ledger.get_snapshot("KB_v0")
+        traces = MetaTraceStore(effective_data_dir / "meta_evolution.sqlite3")
+        diffs = traces.list_m0_diffs(project_id)
+        report_path = pdir / "exploratory_evidence_report.md"
+        report_md = report_path.read_text(encoding="utf-8") if report_path.exists() else None
+        status = (
+            "APPROVED_READY_FOR_M1"
+            if charter is not None
+            else ("STOPPED_WITH_REPORT" if report_md is not None else "AWAITING_HAG")
+        )
+        return {
+            "project_id": project_id,
+            "demo_mode": demo_mode,
+            "status": status,
+            "revision_rounds": state.revision_rounds,
+            "intent": state.intent.model_dump(mode="json"),
+            "calibration_package": pkg.model_dump(mode="json"),
+            "charter": charter.model_dump(mode="json") if charter else None,
+            "kb_v0_snapshot": snap.model_dump(mode="json") if snap else None,
+            "alignment_diff": diffs[-1].model_dump(mode="json") if diffs else None,
+            "exploratory_report_md": report_md,
+        }
+
+    @app.post("/api/projects/{project_id}/m0/feedback")
+    async def submit_m0_feedback(project_id: str, req: M0FeedbackRequest) -> Dict[str, Any]:
+        meta = (
+            json.loads(_project_meta_path(project_id).read_text(encoding="utf-8"))
+            if _project_meta_path(project_id).exists()
+            else {}
+        )
+        demo_mode = req.demo_mode or bool(meta.get("demo_mode", False))
+        pipeline = _build_pipeline(project_id, demo_mode=demo_mode)
+        try:
+            result = await pipeline.submit_human_feedback(req.patch)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"HAG 校准执行失败：{exc}") from exc
+        return result.model_dump(mode="json")
+
+    @app.post("/api/projects/{project_id}/vault/upload")
+    async def upload_private_dataset(
+        project_id: str,
+        file: UploadFile = File(...),
+        description: str = "",
+    ) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        kb = KnowledgeBase(project_id, pdir)
+        m0_ctx = CallerContext(role=ModuleRole.M0)
+        suffix = Path(file.filename or "upload.csv").suffix or ".csv"
+        with tempfile.TemporaryDirectory() as td:
+            tmp_file = Path(td) / (Path(file.filename or f"data{suffix}").name)
+            content = await file.read()
+            tmp_file.write_bytes(content)
+            entry = kb.vault.mount_file(m0_ctx, tmp_file, description=description or "Uploaded via Web UI")
+        return {"ok": True, "entry": entry.model_dump(mode="json")}
+
+    # ============================================================
+    # 3. Four-Tier KB Inspector, Bitemporal Replay & T3 HippoRAG-2 Recall
+    # ============================================================
+    @app.get("/api/projects/{project_id}/kb")
+    async def inspect_project_kb(
+        project_id: str,
+        t1_up_to_seq: Optional[int] = Query(default=None),
+    ) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        kb = KnowledgeBase(project_id, pdir)
+        anchor_ctx = CallerContext(role=ModuleRole.ANCHOR)
+
+        integrity = kb.ledger.verify_chain_integrity()
+        t1_state = kb.t1.replay(anchor_ctx, up_to_seq=t1_up_to_seq)
+        all_events = kb.ledger.list_events()
+        t1_events = [
+            {
+                "seq": e.seq,
+                "timestamp": e.timestamp,
+                "actor_role": e.actor_role,
+                "event_type": e.event_type,
+                "event_hash": e.event_hash,
+            }
+            for e in all_events
+            if e.stream == "T1_ACE"
+        ]
+        charter = kb.t0.get_charter(anchor_ctx)
+        scope = kb.t0.get_scope(anchor_ctx)
+        return {
+            "project_id": project_id,
+            "ledger_integrity": integrity.model_dump(mode="json"),
+            "t1_timeline": t1_events,
+            "t1_replayed_seq": t1_up_to_seq or t1_state.last_seq,
+            "t0": {
+                "locked": kb.t0.is_locked(),
+                "scope": scope.model_dump(mode="json") if scope else None,
+                "axioms": [a.model_dump(mode="json") for a in kb.t0.list_axioms(anchor_ctx)],
+                "definitions": [d.model_dump(mode="json") for d in kb.t0.list_definitions(anchor_ctx)],
+                "charter": charter.model_dump(mode="json") if charter else None,
+            },
+            "t1": {
+                "active_nodes": [n.model_dump(mode="json") for n in t1_state.active_nodes()],
+                "active_edges": [e.model_dump(mode="json") for e in t1_state.active_edges()],
+                "active_clusters": [c.model_dump(mode="json") for c in t1_state.active_clusters()],
+                "mermaid": t1_state.to_mermaid(),
+            },
+            "t2": {
+                "conflicts": [c.model_dump(mode="json") for c in kb.t2.list_open_conflicts(anchor_ctx)],
+                "route_drafts": [r.model_dump(mode="json") for r in kb.t2.list_route_drafts(anchor_ctx)],
+                "hypothesis_sets": [h.model_dump(mode="json") for h in kb.t2.list_hypothesis_sets(anchor_ctx)],
+            },
+            "t3": {
+                "sources": [s.model_dump(mode="json") for s in kb.t3.list_sources(anchor_ctx, include_banned=True)],
+                "public_datasets": [d.model_dump(mode="json") for d in kb.t3.list_public_datasets(anchor_ctx)],
+            },
+            "vault": [e.model_dump(mode="json") for e in kb.vault.list_entries(anchor_ctx)],
+        }
+
+    @app.post("/api/projects/{project_id}/t3/recall")
+    async def recall_t3_sparse(project_id: str, req: T3RecallRequest) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        kb = KnowledgeBase(project_id, pdir)
+        m1_ctx = CallerContext(role=ModuleRole.M1)
+        hits = kb.t3.sparse_recall(m1_ctx, query=req.query, top_k=req.top_k)
+        return {"results": [h.model_dump(mode="json") for h in hits]}
+
+    return app
