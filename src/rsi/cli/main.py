@@ -25,6 +25,8 @@ from rsi.m0.schemas import (
 )
 from rsi.m1 import CharterNotLockedError, M1EntryReason, M1ProblemFramingPipeline, M1RunRequest
 from rsi.m2 import M2HypothesisPipeline, M2RunRequest, MissingObjectiveError
+from rsi.m6 import M6EpochRequest, M6MetaEvolutionPipeline
+from rsi.orchestrator import InnerLoopConfig, InnerLoopOrchestrator
 from rsi.types import CallerContext, HAGDecision, ModuleRole, VariableRole
 from rsi.ui.demo_mock import build_demo_gateway_and_router
 
@@ -32,10 +34,14 @@ app = typer.Typer(name="rsi", help="Scientific RSI: Four-Tier KB & Bi-Level Disc
 m0_app = typer.Typer(help="M0 Cold-Start & Human Alignment Gate commands")
 m1_app = typer.Typer(help="M1 Problem Framing & Local Subgraph Activation commands")
 m2_app = typer.Typer(help="M2 Candidate Hypothesis Generation & Preregistration commands")
+loop_app = typer.Typer(help="M1-M5 Inner-Loop Scientific Discovery Orchestrator")
+m6_app = typer.Typer(help="M6 Outer-Loop Meta-Evolution (HGM + Dual-Set Gate)")
 kb_app = typer.Typer(help="Inspect Four-Tier Knowledge Base & Immutable Ledger")
 app.add_typer(m0_app, name="m0")
 app.add_typer(m1_app, name="m1")
 app.add_typer(m2_app, name="m2")
+app.add_typer(loop_app, name="loop")
+app.add_typer(m6_app, name="m6")
 app.add_typer(kb_app, name="kb")
 
 console = Console()
@@ -291,6 +297,61 @@ def m2_propose(
             f"Parent Objective    : {pkg.parent_objective_id}\n"
             f"反方审查结论        : {pkg.critique_report.verdict}（修订 {pkg.revision_rounds_used} 轮）",
             border_style="green",
+        )
+    )
+
+
+@loop_app.command("run")
+def loop_run(
+    project_id: str = typer.Argument(..., help="已完成 M0 冻结的项目 ID"),
+    budget: float = typer.Option(60.0, "--budget", "-b", help="初始实证预算"),
+    max_iter: int = typer.Option(3, "--max-iter", "-n", help="最大内环迭代次数"),
+    demo: bool = typer.Option(False, "--demo", help="使用内置离线演示模型"),
+) -> None:
+    """Execute closed M1 -> M2 -> M3 -> M4 -> M5 scientific discovery loop."""
+    settings = RSISettings()
+    llm = build_demo_gateway_and_router()[0] if demo else None
+    orch = InnerLoopOrchestrator.from_settings(settings, project_id=project_id, llm=llm)
+    summary = asyncio.run(orch.run(InnerLoopConfig(initial_budget=budget, max_iterations=max_iter)))
+
+    tbl = Table(title=f"内环 M1–M5 执行轨迹 ({project_id})")
+    tbl.add_column("轮次", justify="right")
+    tbl.add_column("HypothesisSet")
+    tbl.add_column("Protocol")
+    tbl.add_column("Verdict", style="bold green")
+    tbl.add_column("Route")
+    tbl.add_column("KL (bits)", justify="right")
+    tbl.add_column("剩余预算", justify="right")
+    for it in summary.iterations:
+        tbl.add_row(
+            str(it.iteration),
+            it.hypothesis_set_id,
+            it.protocol_id,
+            it.verdict.value,
+            it.next_route.value,
+            f"{it.realized_kl_bits:.3f}",
+            f"{it.budget_after:.1f}",
+        )
+    console.print(tbl)
+
+
+@m6_app.command("evolve")
+def m6_evolve(
+    block_id: str = typer.Option("m0.scoper.system", "--block", help="目标 # EVOLVE-BLOCK ID"),
+    demo: bool = typer.Option(False, "--demo", help="使用内置离线演示模型"),
+) -> None:
+    """Run one M6 outer-loop meta-evolution epoch (HGM clade + Dual-Set Non-Inferiority Gate)."""
+    settings = RSISettings()
+    llm = build_demo_gateway_and_router()[0] if demo else None
+    pipeline = M6MetaEvolutionPipeline.from_settings(settings, llm=llm)
+    res = asyncio.run(pipeline.run_epoch(M6EpochRequest(target_block_id=block_id)))
+    console.print(
+        Panel.fit(
+            f"[bold cyan]M6 纪元进化完成 ({res.epoch_id})[/bold cyan]\n"
+            f"目标块：{res.target_block_id} | 选中父节点：{res.selected_parent_id}\n"
+            f"D_in 平均增益：{res.gate_report.d_in_mean_delta:+.4f} (95% CI Low: {res.gate_report.d_in_ci95_low:+.4f})\n"
+            f"双集零退化门控：{'PASSED -> 晋升 v' + str(res.new_registry_version) if res.promoted_to_registry else 'REJECTED'}",
+            border_style="green" if res.promoted_to_registry else "red",
         )
     )
 

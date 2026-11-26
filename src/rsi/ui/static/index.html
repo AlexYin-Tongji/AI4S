@@ -11,14 +11,16 @@
   <header class="topbar">
     <div class="brand">
       <span>🧬 Scientific RSI</span>
-      <span class="pill">V2.0 · M0–M2 + 四层知识库 T0–T3</span>
+      <span class="pill">V2.0 · 全栈 M0–M6 + T0–T3</span>
     </div>
     <nav class="tabs">
-      <button class="tab-btn active" data-tab="settings">⚙️ 模型与搜索配置</button>
+      <button class="tab-btn active" data-tab="settings">⚙️ 模型配置</button>
       <button class="tab-btn" data-tab="m0">🚀 M0 冷启动</button>
       <button class="tab-btn" data-tab="m1">🎯 M1 问题界定</button>
       <button class="tab-btn" data-tab="m2">🧪 M2 竞争假设</button>
-      <button class="tab-btn" data-tab="kb">🧠 四层知识库</button>
+      <button class="tab-btn" data-tab="loop">⚡ M3–M5 闭环</button>
+      <button class="tab-btn" data-tab="m6">🧬 M6 元进化</button>
+      <button class="tab-btn" data-tab="kb">🧠 知识库审计</button>
     </nav>
   </header>
 
@@ -259,7 +261,58 @@
       <div id="m2-workspace"></div>
     </section>
 
-    <!-- ==================== TAB 5: KB INSPECTOR ==================== -->
+    <!-- ==================== TAB 5: M3-M5 INNER LOOP ==================== -->
+    <section id="tab-loop" class="panel-view">
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+          <div>
+            <h2 style="margin-bottom: 2px;">⚡ 内环实证发现闭环（M3 BOED 选优 → M4 隔离执行 → M5 盲审与五态判决）</h2>
+            <div class="section-sub" style="margin: 0;">自动按五态认知判决机（1 确证 / -1 证伪 / 0 继续 M3 / 2 范式异常回 M1 / 3 预算耗尽）推进，并经独立单主张盲审后以 ACE 原子操作更新 T1。</div>
+          </div>
+          <div class="row">
+            <select id="loop-project-selector" style="width: 240px;"></select>
+            <button class="btn btn-sm" id="btn-load-loop">刷新</button>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label>初始实证预算 (Budget)</label>
+            <input type="number" id="loop-budget" value="60" min="10" max="500" />
+          </div>
+          <div class="field">
+            <label>最大内环轮次 / 目标 RI 95% HDI 宽度</label>
+            <div class="row">
+              <input type="number" id="loop-max-iter" value="3" min="1" max="10" style="width:90px;" />
+              <input type="number" id="loop-target-width" value="0.12" step="0.02" min="0.02" max="0.5" style="width:100px;" />
+            </div>
+          </div>
+          <div class="field" style="padding-top: 20px;">
+            <button class="btn btn-green" id="btn-run-loop" style="width:100%;">⚡ 一键运行 M1→M5 内环闭环</button>
+          </div>
+        </div>
+      </div>
+      <div id="loop-workspace"></div>
+    </section>
+
+    <!-- ==================== TAB 6: M6 META EVOLUTION ==================== -->
+    <section id="tab-m6" class="panel-view">
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+          <div>
+            <h2 style="margin-bottom: 2px;">🧬 M6 外环元进化引擎（HGM 支系元生产力 + 双集零退化门控）</h2>
+            <div class="section-sub" style="margin: 0;">仅在纪元边界演进 # EVOLVE-BLOCK 策略块，彻底隔离冻结外部锚点；必须同时通过 D_in 正向修复、D_out 零退化与 100% 安全拦截才允许晋升。</div>
+          </div>
+          <button class="btn btn-sm" id="btn-load-m6">刷新状态</button>
+        </div>
+        <div class="row">
+          <select id="m6-block-selector" style="width: 300px;"></select>
+          <button class="btn btn-primary" id="btn-run-m6">🧬 执行一轮 M6 纪元进化</button>
+        </div>
+      </div>
+      <div id="m6-workspace"></div>
+    </section>
+
+    <!-- ==================== TAB 7: KB INSPECTOR ==================== -->
     <section id="tab-kb" class="panel-view">
       <div class="card">
         <div class="row" style="justify-content: space-between;">

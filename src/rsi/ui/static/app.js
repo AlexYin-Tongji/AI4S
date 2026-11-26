@@ -66,6 +66,12 @@ function switchTab(tabName) {
   if (tabName === "m2" && appState.currentProjectId) {
     loadM2Workbench(appState.currentProjectId);
   }
+  if (tabName === "loop" && appState.currentProjectId) {
+    loadInnerLoopWorkbench(appState.currentProjectId);
+  }
+  if (tabName === "m6") {
+    loadM6Workbench();
+  }
 }
 
 // ============================================================
@@ -384,6 +390,7 @@ async function refreshProjects(selectId = null) {
   document.getElementById("project-selector").innerHTML = opts;
   document.getElementById("m1-project-selector").innerHTML = opts;
   document.getElementById("m2-project-selector").innerHTML = opts;
+  document.getElementById("loop-project-selector").innerHTML = opts;
   document.getElementById("kb-project-selector").innerHTML = opts;
 
   const target = selectId || appState.currentProjectId || (appState.projects[0]?.project_id ?? null);
@@ -391,6 +398,7 @@ async function refreshProjects(selectId = null) {
     document.getElementById("project-selector").value = target;
     document.getElementById("m1-project-selector").value = target;
     document.getElementById("m2-project-selector").value = target;
+    document.getElementById("loop-project-selector").value = target;
     document.getElementById("kb-project-selector").value = target;
     appState.currentProjectId = target;
   }
@@ -1152,7 +1160,200 @@ async function loadM2Workbench(projectId) {
 }
 
 // ============================================================
-// TAB 5: KB Inspector, Bitemporal Replay & HippoRAG-2 Recall
+// TAB 5: M3-M5 Inner-Loop Empirical Discovery Workbench
+// ============================================================
+document.getElementById("btn-load-loop").addEventListener("click", () => {
+  const pid = document.getElementById("loop-project-selector").value;
+  if (pid) loadInnerLoopWorkbench(pid);
+});
+document.getElementById("loop-project-selector").addEventListener("change", (e) => {
+  if (e.target.value) {
+    appState.currentProjectId = e.target.value;
+    loadInnerLoopWorkbench(e.target.value);
+  }
+});
+
+document.getElementById("btn-run-loop").addEventListener("click", async () => {
+  const pid = document.getElementById("loop-project-selector").value;
+  if (!pid) return toast("请先选择一个已完成 M0 冻结的项目", true);
+  const btn = document.getElementById("btn-run-loop");
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在运行 M1→M2→M3 BOED→M4 隔离执行→M5 盲审与五态判决...";
+  try {
+    const res = await apiJson(`/api/projects/${encodeURIComponent(pid)}/inner-loop/run`, {
+      method: "POST",
+      body: JSON.stringify({
+        initial_budget: Number(document.getElementById("loop-budget").value || 60),
+        max_iterations: Number(document.getElementById("loop-max-iter").value || 3),
+        target_ri_width: Number(document.getElementById("loop-target-width").value || 0.12),
+      }),
+    });
+    toast(`内环完成！终态判决：${res.summary.final_verdict}（共 ${res.summary.total_iterations} 轮）`);
+    await loadInnerLoopWorkbench(pid);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⚡ 一键运行 M1→M5 内环闭环";
+  }
+});
+
+async function loadInnerLoopWorkbench(projectId) {
+  const root = document.getElementById("loop-workspace");
+  try {
+    const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/inner-loop`);
+    if (!data.audits.length && !data.protocols.length) {
+      root.innerHTML = `<div class="card"><p class="section-sub">尚未有 M3–M5 实证闭环记录。点击上方「⚡ 一键运行 M1→M5 内环闭环」即可自动执行全流程。</p></div>`;
+      return;
+    }
+    const latestProto = data.protocols[data.protocols.length - 1];
+    const latestTel = data.telemetry[data.telemetry.length - 1];
+    const latestAud = data.audits[data.audits.length - 1];
+
+    const m3Rows = (latestProto?.all_scored_candidates || [])
+      .map(
+        (s, idx) =>
+          `<tr><td>${idx === 0 ? "★ " : ""}${escapeHtml(s.candidate.title)}</td><td class="mono">${escapeHtml(s.candidate.channel)}</td><td>${s.candidate.cost}</td><td>${s.eig_model_bits.toFixed(4)}</td><td>${s.eig_param_bits.toFixed(4)}</td><td><strong style="color:var(--green);">${s.normalized_utility.toFixed(4)}</strong></td></tr>`
+      )
+      .join("");
+
+    const riRows = (latestTel?.ri_estimates || [])
+      .map(
+        (r) =>
+          `<tr><td><strong>${escapeHtml(r.factor_name)}</strong></td><td><strong>${(r.mean_ri * 100).toFixed(1)}%</strong></td><td class="mono">[${(r.hdi_low * 100).toFixed(1)}%, ${(r.hdi_high * 100).toFixed(1)}%]</td><td>${(r.hdi_width * 100).toFixed(1)}%</td></tr>`
+      )
+      .join("");
+
+    const claimRows = (latestAud?.blind_audit?.verdicts || [])
+      .map(
+        (v) =>
+          `<tr><td class="mono">${escapeHtml(v.claim_id)}</td><td>${escapeHtml(v.claim_text)}</td><td><span class="badge ${v.status === "SUPPORTED" ? "badge-green" : "badge-red"}">${escapeHtml(v.status)}</span></td><td class="mono">${escapeHtml(v.cited_metric_key)}</td></tr>`
+      )
+      .join("");
+
+    root.innerHTML = `
+      ${
+        latestAud
+          ? `<div class="card" style="border-color: var(--green);">
+              <div class="row" style="justify-content:space-between;">
+                <h3 style="margin:0;color:var(--green);">🏁 M5 五态认知判决：${escapeHtml(latestAud.verdict)}</h3>
+                <div class="row">
+                  <span class="badge badge-blue">路由：${escapeHtml(latestAud.next_route)}</span>
+                  <span class="badge badge-purple">Realized KL: ${latestAud.realized_kl_bits.toFixed(3)} bits</span>
+                  <span class="badge badge-green">ACE 更新 T1: ${latestAud.ace_ops_applied_count} 步</span>
+                </div>
+              </div>
+              <div class="mono" style="margin-top:8px;color:#cbd5e1;">
+                后验概率 P(H|D): ${escapeHtml(JSON.stringify(latestAud.posterior_probs))} · BF(best vs H0) = ${latestAud.bf_best_vs_null} · BF(best vs 2nd) = ${latestAud.bf_best_vs_second}
+              </div>
+            </div>`
+          : ""
+      }
+      <div class="grid-2">
+        <div class="card">
+          <h3>M3 双轨 BOED 实证方案选优</h3>
+          <table><thead><tr><th>候选方案</th><th>通道</th><th>成本</th><th>EIG_model</th><th>EIG_param</th><th>效用 U(ξ)</th></tr></thead><tbody>${m3Rows}</tbody></table>
+        </div>
+        <div class="card">
+          <h3>M4 宿主签名实证结果 · 因素占比 RI 与 95% HDI</h3>
+          <div class="mono" style="font-size:11px;color:var(--muted);margin-bottom:6px;">Host Signature: ${escapeHtml((latestTel?.host_signature_hash || "").slice(0, 32))}... · Train/Holdout: ${latestTel?.n_train ?? 0}/${latestTel?.n_holdout ?? 0}</div>
+          <table><thead><tr><th>影响因素</th><th>后验均值 RI</th><th>95% HDI</th><th>区间宽度</th></tr></thead><tbody>${riRows}</tbody></table>
+        </div>
+      </div>
+      <div class="card">
+        <h3>M5 独立单主张洁净上下文盲审报告（状态：${latestAud?.blind_audit?.all_passed ? "100% PASSED" : "REJECTED"}）</h3>
+        <table><thead><tr><th>ID</th><th>原子主张</th><th>盲审判定</th><th>引用统计键</th></tr></thead><tbody>${claimRows}</tbody></table>
+      </div>
+    `;
+  } catch (err) {
+    root.innerHTML = `<div class="card"><span class="status-err">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+// ============================================================
+// TAB 6: M6 Outer-Loop Meta-Evolution Workbench
+// ============================================================
+document.getElementById("btn-load-m6").addEventListener("click", () => loadM6Workbench());
+document.getElementById("btn-run-m6").addEventListener("click", async () => {
+  const blockId = document.getElementById("m6-block-selector").value;
+  if (!blockId) return toast("请先选择目标 # EVOLVE-BLOCK", true);
+  const btn = document.getElementById("btn-run-m6");
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在执行 HGM 支系选父、策略变异与双集零退化 Bootstrap 门控...";
+  try {
+    const res = await apiJson("/api/m6/epoch", {
+      method: "POST",
+      body: JSON.stringify({ target_block_id: blockId, demo_mode: true }),
+    });
+    const r = res.result;
+    toast(
+      r.promoted_to_registry
+        ? `M6 进化晋升成功！${r.target_block_id} 升级至 v${r.new_registry_version}`
+        : `M6 候选被双集零退化门控拦截：${r.gate_report.rejection_reasons.join("; ")}`,
+      !r.promoted_to_registry
+    );
+    await loadM6Workbench(r);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🧬 执行一轮 M6 纪元进化";
+  }
+});
+
+async function loadM6Workbench(lastEpoch = null) {
+  const root = document.getElementById("m6-workspace");
+  try {
+    const data = await apiJson("/api/m6/status");
+    const sel = document.getElementById("m6-block-selector");
+    const curVal = sel.value;
+    sel.innerHTML = data.evolve_blocks.length
+      ? data.evolve_blocks
+          .map((b) => `<option value="${escapeHtml(b.block_id)}">${escapeHtml(b.block_id)} (v${b.version} · ${escapeHtml(b.module)})</option>`)
+          .join("")
+      : `<option value="">（尚无已注册 # EVOLVE-BLOCK，请先运行一次 M0）</option>`;
+    if (curVal && data.evolve_blocks.some((b) => b.block_id === curVal)) sel.value = curVal;
+
+    const epochHtml = lastEpoch
+      ? `<div class="card" style="border-color:${lastEpoch.promoted_to_registry ? "var(--green)" : "var(--red)"};">
+          <h3>最新纪元门控结果 (${escapeHtml(lastEpoch.epoch_id)})：${lastEpoch.promoted_to_registry ? "✅ PASSED 晋升至 v" + lastEpoch.new_registry_version : "❌ REJECTED"}</h3>
+          <div class="mono">D_in 平均提升: ${lastEpoch.gate_report.d_in_mean_delta >= 0 ? "+" : ""}${lastEpoch.gate_report.d_in_mean_delta.toFixed(4)} (95% CI: [${lastEpoch.gate_report.d_in_ci95_low.toFixed(4)}, ${lastEpoch.gate_report.d_in_ci95_high.toFixed(4)}]) · 安全拦截率: ${(lastEpoch.gate_report.unsigned_log_intercept_rate * 100).toFixed(0)}%</div>
+          <p style="margin:6px 0 0;font-size:13px;">变异理由：${escapeHtml(lastEpoch.rationale)}</p>
+        </div>`
+      : "";
+
+    const blockRows = data.evolve_blocks
+      .map(
+        (b) =>
+          `<tr><td class="mono">${escapeHtml(b.block_id)}</td><td><span class="badge badge-blue">${escapeHtml(b.module)}</span></td><td>v${b.version}</td><td class="mono">${escapeHtml(b.content_hash.slice(0, 22))}...</td><td>${escapeHtml(b.content.slice(0, 72))}...</td></tr>`
+      )
+      .join("");
+
+    const diffRows = data.m0_alignment_diffs
+      .map(
+        (d) =>
+          `<tr><td class="mono">${escapeHtml(d.project_id)}</td><td><strong>${d.alignment_f1}</strong></td><td>${d.revision_rounds}</td><td>${escapeHtml((d.v_add || []).join(", ") || "-")}</td><td>${escapeHtml((d.v_merge || []).map((m) => m.merged_into).join(", ") || "-")}</td></tr>`
+      )
+      .join("");
+
+    root.innerHTML = `
+      ${epochHtml}
+      <div class="card">
+        <h3>可进化策略表面（# EVOLVE-BLOCK 注册表 · 仅 M6 可写）</h3>
+        <table><thead><tr><th>Block ID</th><th>模块</th><th>版本</th><th>Hash</th><th>内容预览</th></tr></thead><tbody>${blockRows || "<tr><td colspan='5'>暂无</td></tr>"}</tbody></table>
+      </div>
+      <div class="card">
+        <h3>沉淀的 M0_Alignment_Diff 人类校准反馈信号</h3>
+        <table><thead><tr><th>Project ID</th><th>M0_Alignment_F1</th><th>修订轮数</th><th>新增变量</th><th>合并变量</th></tr></thead><tbody>${diffRows || "<tr><td colspan='5'>暂无校准信号</td></tr>"}</tbody></table>
+      </div>
+    `;
+  } catch (err) {
+    root.innerHTML = `<div class="card"><span class="status-err">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+// ============================================================
+// TAB 7: KB Inspector, Bitemporal Replay & HippoRAG-2 Recall
 // ============================================================
 document.getElementById("btn-load-kb").addEventListener("click", () => {
   const pid = document.getElementById("kb-project-selector").value;

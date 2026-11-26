@@ -30,6 +30,11 @@ from rsi.m2.pipeline import (
     SandboxValidationError,
 )
 from rsi.m2.schemas import M2RunRequest
+from rsi.m3 import M3DesignSelectionPipeline, M3RunRequest, MissingPreregistrationError, NoFeasibleDesignError
+from rsi.m4 import M4IsolatedExecutionPipeline, M4RunRequest, MissingProtocolError
+from rsi.m5 import M5AuditRefinementPipeline, M5RunRequest, UnsignedTelemetryError
+from rsi.m6 import M6EpochRequest, M6MetaEvolutionPipeline
+from rsi.orchestrator import InnerLoopConfig, InnerLoopOrchestrator
 from rsi.types import CallerContext, ModuleRole
 from rsi.ui.demo_mock import build_demo_gateway_and_router
 from rsi.ui.settings_store import (
@@ -90,6 +95,21 @@ class M2ProposeAPIRequest(BaseModel):
     enable_adversary: bool = True
     notes: str = ""
     demo_mode: Optional[bool] = None
+
+
+class InnerLoopAPIRequest(BaseModel):
+    initial_budget: float = Field(default=60.0, gt=0.0)
+    max_iterations: int = Field(default=3, ge=1, le=10)
+    target_ri_width: float = Field(default=0.12, gt=0.0, lt=1.0)
+    inject_paradigm_anomaly_on_iter: Optional[int] = None
+    demo_mode: Optional[bool] = None
+
+
+class M6EpochAPIRequest(BaseModel):
+    target_block_id: str = "m0.scoper.system"
+    delta_min_gain: float = Field(default=0.02, ge=0.0)
+    delta_tol: float = Field(default=0.01, ge=0.0)
+    demo_mode: bool = True
 
 
 def create_app(data_dir: Optional[Path] = None) -> FastAPI:
@@ -573,5 +593,96 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"M2 预注册执行失败：{exc}") from exc
         return {"ok": True, "package": pkg.model_dump(mode="json")}
+
+    # ============================================================
+    # 6. Modules 3-5 & Inner-Loop Orchestrator (M3 -> M4 -> M5)
+    # ============================================================
+    def _resolve_demo_flag(project_id: str, override: Optional[bool]) -> bool:
+        if override is not None:
+            return override
+        meta_path = _project_meta_path(project_id)
+        if meta_path.exists():
+            return bool(json.loads(meta_path.read_text(encoding="utf-8")).get("demo_mode", False))
+        return False
+
+    @app.get("/api/projects/{project_id}/inner-loop")
+    async def get_inner_loop_state(project_id: str) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        runtime = store.to_runtime_rsi_settings()
+        gw, _ = build_demo_gateway_and_router()
+        m3 = M3DesignSelectionPipeline.from_settings(runtime, project_id=project_id, llm=gw)
+        m4 = M4IsolatedExecutionPipeline.from_settings(runtime, project_id=project_id)
+        m5 = M5AuditRefinementPipeline.from_settings(runtime, project_id=project_id, llm=gw)
+        return {
+            "project_id": project_id,
+            "protocols": [p.model_dump(mode="json") for p in m3.protocol_store.list_protocols()],
+            "telemetry": [t.model_dump(mode="json") for t in m4.telemetry_store.list_telemetry()],
+            "audits": [a.model_dump(mode="json") for a in m5.audit_store.list_audits()],
+        }
+
+    @app.post("/api/projects/{project_id}/inner-loop/run")
+    async def run_inner_loop(project_id: str, req: InnerLoopAPIRequest) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        demo_mode = _resolve_demo_flag(project_id, req.demo_mode)
+        runtime = store.to_runtime_rsi_settings()
+        llm = build_demo_gateway_and_router()[0] if demo_mode else None
+        orch = InnerLoopOrchestrator.from_settings(runtime, project_id=project_id, llm=llm)
+        try:
+            summary = await orch.run(
+                InnerLoopConfig(
+                    initial_budget=req.initial_budget,
+                    max_iterations=req.max_iterations,
+                    target_ri_width=req.target_ri_width,
+                    inject_paradigm_anomaly_on_iter=req.inject_paradigm_anomaly_on_iter,
+                )
+            )
+        except (CharterNotLockedError, MissingObjectiveError, MissingPreregistrationError, MissingProtocolError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (NoFeasibleDesignError, UnsignedTelemetryError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"内环 M1-M5 执行失败：{exc}") from exc
+        return {"ok": True, "summary": summary.model_dump(mode="json")}
+
+    # ============================================================
+    # 7. Module 6 (M6): Outer-Loop Meta-Evolution Endpoints
+    # ============================================================
+    @app.get("/api/m6/status")
+    async def get_m6_status() -> Dict[str, Any]:
+        runtime = store.to_runtime_rsi_settings()
+        gw, _ = build_demo_gateway_and_router()
+        m6 = M6MetaEvolutionPipeline.from_settings(runtime, llm=gw)
+        m6_ctx = CallerContext(role=ModuleRole.M6)
+        blocks = m6.registry.list_blocks(m6_ctx)
+        diffs = m6.trace_store.list_m0_diffs()
+        archive_nodes = m6.archive.list_nodes()
+        return {
+            "evolve_blocks": [b.model_dump(mode="json") for b in blocks],
+            "m0_alignment_diffs": [d.model_dump(mode="json") for d in diffs],
+            "archive_nodes": [n.model_dump(mode="json") for n in archive_nodes],
+        }
+
+    @app.post("/api/m6/epoch")
+    async def run_m6_epoch(req: M6EpochAPIRequest) -> Dict[str, Any]:
+        runtime = store.to_runtime_rsi_settings()
+        llm = build_demo_gateway_and_router()[0] if req.demo_mode else None
+        m6 = M6MetaEvolutionPipeline.from_settings(runtime, llm=llm)
+        try:
+            res = await m6.run_epoch(
+                M6EpochRequest(
+                    target_block_id=req.target_block_id,
+                    delta_min_gain=req.delta_min_gain,
+                    delta_tol=req.delta_tol,
+                )
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"M6 纪元进化执行失败：{exc}") from exc
+        return {"ok": True, "result": res.model_dump(mode="json")}
 
     return app

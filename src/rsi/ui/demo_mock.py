@@ -446,9 +446,108 @@ def build_demo_gateway_and_router() -> tuple[LLMGateway, CompositeSearchRouter]:
                 ensure_ascii=False,
             )
 
+        if tag == "m3_proposer":
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "design_id": "des_offline_stratified",
+                            "title": "分层离线离散选择计量检验（80/20 留出折 + SOC 交互项）",
+                            "channel": "OFFLINE_DATA_QUERY",
+                            "description": "在只读数据卷样本上执行 80/20 留出折 MNL vs SOC 分层 Mixed Logit 似然对比与 95% HDI 占比估计",
+                            "cost": 15.0,
+                            "sample_size": 1200,
+                            "design_matrix": [
+                                [-1.1, 1.3, 0.8, 0.3],
+                                [1.0, -0.9, -0.5, 0.2],
+                                [0.1, 0.2, 0.9, 1.1],
+                            ],
+                            "pragmatic_utility": 0.85,
+                            "rationale": "高对比度属性权衡矩阵，可同时最大化 H1/H2 模型区分度与 RI 精度。",
+                        },
+                        {
+                            "design_id": "des_dce_survey_pilot",
+                            "title": "高对比度 DCE 问卷补采（低 SOC 紧急情景题组）",
+                            "channel": "SURVEY_DCE_DISPATCH",
+                            "description": "投放带注意力检测的 400 份 D-Optimal 离散选择实验问卷",
+                            "cost": 35.0,
+                            "sample_size": 400,
+                            "design_matrix": [
+                                [-0.9, 1.1, 0.7, 0.1],
+                                [0.8, -0.7, -0.4, 0.4],
+                                [0.0, 0.3, 0.5, 0.8],
+                            ],
+                            "pragmatic_utility": 0.65,
+                            "rationale": "适合缺乏离线数据时的主动问卷采集。",
+                        },
+                        {
+                            "design_id": "des_weak_cheap",
+                            "title": "低对比度廉价粗筛抽样",
+                            "channel": "OFFLINE_DATA_QUERY",
+                            "description": "属性区分度较弱的小样本抽样",
+                            "cost": 12.0,
+                            "sample_size": 80,
+                            "design_matrix": [
+                                [0.1, 0.1, 0.1, 0.1],
+                                [0.0, 0.0, 0.0, 0.0],
+                                [-0.1, -0.1, -0.1, -0.1],
+                            ],
+                            "pragmatic_utility": 0.20,
+                            "rationale": "对照组：成本低但 EIG 极低，应被 BOED 引擎淘汰。",
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        if tag == "m5_explainer":
+            return json.dumps(
+                {
+                    "summary_markdown": (
+                        "### M5 独立统计审计摘要\n"
+                        "- 在 80/20 留出折评估中，受剩余电量 SOC 调制的异质性模型显著优于零假设与同质基线（BF > 10）。\n"
+                        "- 确定性 Laplace 后验换算出的各因素相对重要性（RI）95% HDI 宽度已达标。\n"
+                    ),
+                    "atomic_claims": [
+                        {
+                            "claim_id": "c1",
+                            "text": "异质性机理模型在留出集上的对数似然显著优于等权零基线 H0。",
+                            "is_quantitative": True,
+                        },
+                        {
+                            "claim_id": "c2",
+                            "text": "各影响因素的效用相对重要性（RI）由确定性后验采样计算并附带 95% HDI。",
+                            "is_quantitative": True,
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+        if tag == "m6_mutator":
+            return json.dumps(
+                {
+                    "mutated_content": (
+                        "你是科研 RSI 系统的 M0-1 意图解构与范式定型专家（M6 进化增强版）。\n"
+                        "除识别范式、目标变量与歧义槽位外，请主动提示用户确认是否需要将强相关费用子项（如电价/服务费/停车费）合并为综合成本指标，并显式暴露潜在群体异质性调节变量（如营运 vs 私家车、SOC 紧迫度）。"
+                    ),
+                    "rationale": "吸收历史 M0_Alignment_Diff 中高频出现的费用变量合并（v_merge）与 SOC 调节变量增补信号，提升冷启动一次命中率 M0_Alignment_F1。",
+                },
+                ensure_ascii=False,
+            )
+
         return "{}"
 
     def q_handler(messages: Sequence[LLMMessage], tag: str | None) -> str:
+        if tag == "m5_blind_claim_audit":
+            return json.dumps(
+                {
+                    "status": "SUPPORTED",
+                    "cited_metric_key": "posterior_probs / ri_estimates / ll_h2",
+                    "reason": "单主张与宿主管控层签名统计字段严格一致。",
+                },
+                ensure_ascii=False,
+            )
         body = messages[-1].content
         if "Discrete Choice Modeling of Private EV" in body:
             return json.dumps(
