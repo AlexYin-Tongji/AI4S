@@ -294,6 +294,42 @@ def build_demo_gateway_and_router() -> tuple[LLMGateway, CompositeSearchRouter]:
                 "- 建议上传私家车调研或真实订单 CSV，进入 M1–M5 闭环执行 Mixed Logit 离散选择归因。\n"
             )
 
+        if tag == "m1_framer":
+            prompt_txt = messages[-1].content
+            is_anom = "ANOMALY_REENTRY" in prompt_txt
+            is_fallback = "CHANNEL_FALLBACK" in prompt_txt
+            channel = "SURVEY_DCE_DISPATCH" if is_fallback else "OFFLINE_DATA_QUERY"
+            statement = (
+                "鉴于先前机理模型出现系统性后验预测失配（范式异常），本轮重点排查剩余电量 SOC 与冬季环境温度是否作为未建模调节变量显著改变私家车主对快充功率与综合费用的权衡。"
+                if is_anom
+                else "在聚焦中国一二线城市私家车公共快充场景下，量化综合费用、快充功率、桩位空闲率与设备完好率对充电桩选择的效用相对重要性（RI_k），并检验剩余电量 SOC 对时间/费用权重的调节异质性。"
+            )
+            return json.dumps(
+                {
+                    "problem_statement": statement,
+                    "minimal_sufficient_node_ids": [
+                        "total_cost",
+                        "fast_power",
+                        "availability_queue",
+                        "reliability_fault",
+                        "soc_urgency",
+                        "vehicle_usage",
+                        "charging_choice",
+                    ],
+                    "minimal_sufficient_edge_ids": [],
+                    "suspected_latent_moderators": (
+                        ["soc_urgency", "ambient_temperature_winter", "vehicle_usage"]
+                        if is_anom
+                        else ["soc_urgency", "vehicle_usage"]
+                    ),
+                    "recommended_channel": channel,
+                    "framing_rationale": (
+                        "通过 HippoRAG-2 稀疏唤醒 T3 的群体异质性与低温文献证据，定位当前认知张力最高的参数归因子图，为 M2 构建竞争假设（H0/H1/H2）锁定最小充分变量边界。"
+                    ),
+                },
+                ensure_ascii=False,
+            )
+
         return "{}"
 
     def q_handler(messages: Sequence[LLMMessage], tag: str | None) -> str:

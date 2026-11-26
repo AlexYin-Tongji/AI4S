@@ -21,6 +21,8 @@ from rsi.kb.manager import KnowledgeBase
 from rsi.llm.providers import LLMMessage, OpenAICompatibleProvider
 from rsi.m0.pipeline import M0ColdStartPipeline
 from rsi.m0.schemas import HumanRevisionPatch
+from rsi.m1.pipeline import CharterNotLockedError, M1ProblemFramingPipeline
+from rsi.m1.schemas import M1EntryReason, M1RunRequest
 from rsi.types import CallerContext, ModuleRole
 from rsi.ui.demo_mock import build_demo_gateway_and_router
 from rsi.ui.settings_store import (
@@ -62,6 +64,15 @@ class M0FeedbackRequest(BaseModel):
 class T3RecallRequest(BaseModel):
     query: str
     top_k: int = Field(default=5, ge=1, le=10)
+
+
+class M1FrameAPIRequest(BaseModel):
+    entry_reason: M1EntryReason = M1EntryReason.NORMAL_ADVANCE
+    infeasible_channels: List[str] = Field(default_factory=list)
+    force_subgraph_id: Optional[str] = None
+    t3_top_k: int = Field(default=4, ge=3, le=5)
+    notes: str = ""
+    demo_mode: Optional[bool] = None
 
 
 def create_app(data_dir: Optional[Path] = None) -> FastAPI:
@@ -393,5 +404,90 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         m1_ctx = CallerContext(role=ModuleRole.M1)
         hits = kb.t3.sparse_recall(m1_ctx, query=req.query, top_k=req.top_k)
         return {"results": [h.model_dump(mode="json") for h in hits]}
+
+    # ============================================================
+    # 4. Module 1 (M1): Problem Framing & Local Subgraph Activation
+    # ============================================================
+    def _build_m1_pipeline(project_id: str, demo_mode: bool) -> M1ProblemFramingPipeline:
+        runtime = store.to_runtime_rsi_settings()
+        if demo_mode:
+            gw, _ = build_demo_gateway_and_router()
+            return M1ProblemFramingPipeline.from_settings(runtime, project_id=project_id, llm=gw)
+        if not runtime.pllm_api_key and "127.0.0.1" not in runtime.pllm_base_url and "localhost" not in runtime.pllm_base_url:
+            raise HTTPException(
+                status_code=400,
+                detail="尚未配置 P-LLM API Key。请先在「模型与搜索配置」填写 Key，或在演示项目中使用离线演示模式。",
+            )
+        return M1ProblemFramingPipeline.from_settings(runtime, project_id=project_id)
+
+    @app.get("/api/projects/{project_id}/m1/candidates")
+    async def preview_m1_candidates(
+        project_id: str,
+        entry_reason: M1EntryReason = Query(default=M1EntryReason.NORMAL_ADVANCE),
+    ) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        meta = (
+            json.loads(_project_meta_path(project_id).read_text(encoding="utf-8"))
+            if _project_meta_path(project_id).exists()
+            else {}
+        )
+        # Read-only candidate preview uses mock LLM placeholder (zero LLM calls made)
+        pipeline = _build_m1_pipeline(project_id, demo_mode=True)
+        try:
+            candidates = pipeline.preview_candidates(entry_reason=entry_reason)
+            locked = True
+            lock_error = None
+        except CharterNotLockedError as exc:
+            candidates = []
+            locked = False
+            lock_error = str(exc)
+
+        objectives = pipeline.tracker.list_objectives()
+        return {
+            "project_id": project_id,
+            "charter_locked": locked,
+            "lock_error": lock_error,
+            "demo_mode": bool(meta.get("demo_mode", False)),
+            "candidates": [c.model_dump(mode="json") for c in candidates],
+            "objectives": [o.model_dump(mode="json") for o in objectives],
+        }
+
+    @app.post("/api/projects/{project_id}/m1/frame")
+    async def run_m1_framing(project_id: str, req: M1FrameAPIRequest) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        meta = (
+            json.loads(_project_meta_path(project_id).read_text(encoding="utf-8"))
+            if _project_meta_path(project_id).exists()
+            else {}
+        )
+        demo_mode = bool(meta.get("demo_mode", False)) if req.demo_mode is None else req.demo_mode
+        pipeline = _build_m1_pipeline(project_id, demo_mode=demo_mode)
+        try:
+            obj = await pipeline.run(
+                M1RunRequest(
+                    entry_reason=req.entry_reason,
+                    infeasible_channels=req.infeasible_channels,
+                    force_subgraph_id=req.force_subgraph_id,
+                    t3_top_k=req.t3_top_k,
+                    notes=req.notes,
+                )
+            )
+        except CharterNotLockedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"M1 问题界定执行失败：{exc}") from exc
+        return {"ok": True, "objective": obj.model_dump(mode="json")}
+
+    @app.get("/api/projects/{project_id}/m1/objectives")
+    async def list_m1_objectives(project_id: str) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        pipeline = _build_m1_pipeline(project_id, demo_mode=True)
+        return {"objectives": [o.model_dump(mode="json") for o in pipeline.tracker.list_objectives()]}
 
     return app

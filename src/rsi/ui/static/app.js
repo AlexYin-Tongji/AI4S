@@ -50,15 +50,20 @@ async function apiJson(url, options = {}) {
 // ============================================================
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".panel-view").forEach((v) => v.classList.remove("active"));
-    btn.classList.add("active");
-    document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
-    if (btn.dataset.tab === "kb" && appState.currentProjectId) {
-      loadKBInspector(appState.currentProjectId);
-    }
+    switchTab(btn.dataset.tab);
   });
 });
+
+function switchTab(tabName) {
+  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll(".panel-view").forEach((v) => v.classList.toggle("active", v.id === `tab-${tabName}`));
+  if (tabName === "kb" && appState.currentProjectId) {
+    loadKBInspector(appState.currentProjectId);
+  }
+  if (tabName === "m1" && appState.currentProjectId) {
+    loadM1Workbench(appState.currentProjectId);
+  }
+}
 
 // ============================================================
 // TAB 1: Settings (DeepSeek-Harness-style Provider Pool + Role Routing)
@@ -374,11 +379,13 @@ async function refreshProjects(selectId = null) {
     : `<option value="">（暂无项目，请先启动 M0 冷启动）</option>`;
 
   document.getElementById("project-selector").innerHTML = opts;
+  document.getElementById("m1-project-selector").innerHTML = opts;
   document.getElementById("kb-project-selector").innerHTML = opts;
 
   const target = selectId || appState.currentProjectId || (appState.projects[0]?.project_id ?? null);
   if (target) {
     document.getElementById("project-selector").value = target;
+    document.getElementById("m1-project-selector").value = target;
     document.getElementById("kb-project-selector").value = target;
     appState.currentProjectId = target;
   }
@@ -451,8 +458,11 @@ async function renderM0Workspace() {
     const diff = m0.alignment_diff || {};
     bannerHtml = `
       <div class="card" style="border-color: var(--green); background: rgba(52,211,153,0.08);">
-        <h3 style="color: var(--green);">✅ M0 校准已通过 · KB_v0 已冻结，随时进入 M1 内环</h3>
-        <div class="grid-3 mono">
+        <div class="row" style="justify-content:space-between;">
+          <h3 style="color: var(--green); margin: 0;">✅ M0 校准已通过 · KB_v0 已冻结，随时进入 M1 内环</h3>
+          <button class="btn btn-primary btn-sm" onclick="switchTab('m1')">➡️ 进入 M1 界定本轮问题</button>
+        </div>
+        <div class="grid-3 mono" style="margin-top:8px;">
           <div>Charter Hash: ${escapeHtml(m0.charter.charter_hash.slice(0, 26))}...</div>
           <div>KB_v0 Hash: ${escapeHtml(m0.charter.kb_v0_hash.slice(0, 26))}...</div>
           <div>M0_Alignment_F1: <strong>${diff.alignment_f1 ?? '-'}</strong>（修订 ${diff.revision_rounds ?? 0} 轮）</div>
@@ -805,7 +815,172 @@ window.submitHAG = async function (decision) {
 };
 
 // ============================================================
-// TAB 3: KB Inspector, Bitemporal Replay & HippoRAG-2 Recall
+// TAB 3: M1 Problem Framing & Local Subgraph Activation
+// ============================================================
+document.getElementById("btn-load-m1").addEventListener("click", () => {
+  const pid = document.getElementById("m1-project-selector").value;
+  if (pid) loadM1Workbench(pid);
+});
+
+document.getElementById("m1-project-selector").addEventListener("change", (e) => {
+  if (e.target.value) {
+    appState.currentProjectId = e.target.value;
+    loadM1Workbench(e.target.value);
+  }
+});
+
+document.getElementById("m1-entry-reason").addEventListener("change", () => {
+  const pid = document.getElementById("m1-project-selector").value;
+  if (pid) loadM1Workbench(pid);
+});
+
+document.getElementById("btn-run-m1").addEventListener("click", async () => {
+  const pid = document.getElementById("m1-project-selector").value;
+  if (!pid) return toast("请先选择一个已完成 M0 冻结的项目", true);
+  const btn = document.getElementById("btn-run-m1");
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在执行 M1 张力评分、稀疏唤醒 T3 与问题界定...";
+  try {
+    const entryReason = document.getElementById("m1-entry-reason").value;
+    const infeasRaw = document.getElementById("m1-infeasible-channels").value.trim();
+    const infeasibleChannels = infeasRaw ? infeasRaw.split(/[,，]/).map((s) => s.trim()).filter(Boolean) : [];
+    const topK = Number(document.getElementById("m1-top-k").value || 4);
+    const res = await apiJson(`/api/projects/${encodeURIComponent(pid)}/m1/frame`, {
+      method: "POST",
+      body: JSON.stringify({
+        entry_reason: entryReason,
+        infeasible_channels: infeasibleChannels,
+        t3_top_k: topK,
+      }),
+    });
+    toast(`M1 问题界定完成！生成 ${res.objective.objective_id}`);
+    await loadM1Workbench(pid);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🎯 执行 M1 问题界定";
+  }
+});
+
+async function loadM1Workbench(projectId) {
+  const entryReason = document.getElementById("m1-entry-reason").value || "NORMAL_ADVANCE";
+  const root = document.getElementById("m1-workspace");
+  try {
+    const data = await apiJson(
+      `/api/projects/${encodeURIComponent(projectId)}/m1/candidates?entry_reason=${encodeURIComponent(entryReason)}`
+    );
+    if (!data.charter_locked) {
+      root.innerHTML = `
+        <div class="card" style="border-color: var(--amber);">
+          <h3 style="color: var(--amber);">🔒 M1 门控拦截：T0 ResearchProgramCharter 尚未锁定</h3>
+          <p>${escapeHtml(data.lock_error || "请先回到 M0 完成人机校准并点击 APPROVE 冻结 KB_v0。")}</p>
+          <button class="btn btn-primary btn-sm" onclick="switchTab('m0')">返回 M0 完成校准</button>
+        </div>`;
+      return;
+    }
+
+    const candRows = data.candidates
+      .map(
+        (c, i) => `
+        <tr>
+          <td>${i === 0 ? "★ " : ""}<span class="mono">${escapeHtml(c.subgraph_id)}</span></td>
+          <td>${escapeHtml(c.title)}</td>
+          <td><span class="badge badge-blue">${escapeHtml(c.kind)}</span></td>
+          <td><span class="badge badge-purple">${escapeHtml(c.trigger_mode)}</span></td>
+          <td>${c.tension.mean_u.toFixed(2)}</td>
+          <td>${c.tension.mean_conflict.toFixed(2)}</td>
+          <td>${c.tension.has_anomaly ? '<span class="badge badge-red">YES</span>' : "no"}</td>
+          <td>${c.tension.n_stagnant}</td>
+          <td><strong style="color:var(--green);">${c.tension.priority_score.toFixed(4)}</strong></td>
+        </tr>`
+      )
+      .join("");
+
+    const latestObj = data.objectives.length ? data.objectives[data.objectives.length - 1] : null;
+    let objHtml = `<div class="card"><p class="section-sub">尚未生成 InquiryObjective。点击上方「🎯 执行 M1 问题界定」即可基于最高认知张力子图生成标准 M1→M2 交付对象。</p></div>`;
+
+    if (latestObj) {
+      const alertHtml = latestObj.t0_review_alert
+        ? `<div class="conflict-box"><strong>🚨 T0 硬核复核警报（T0_REVIEW_ALERT）</strong><div>${escapeHtml(latestObj.t0_review_reason || "")}</div></div>`
+        : "";
+      const dataReqHtml = latestObj.human_data_request
+        ? `<div class="conflict-box" style="border-color:var(--amber);background:rgba(251,191,36,0.08);"><strong>⚠️ 实证通道耗尽：请求人类补充数据</strong><div>${escapeHtml(latestObj.human_data_request.requested_data_description)}</div></div>`
+        : "";
+      const briefsHtml = latestObj.t3_evidence_briefs.length
+        ? latestObj.t3_evidence_briefs
+            .map(
+              (b) => `
+              <div class="route-box">
+                <strong>[${escapeHtml(b.source_id)}] ${escapeHtml(b.title)}</strong> (${b.pub_year})
+                <span class="badge badge-blue">${escapeHtml(b.grade)}</span>
+                <span class="badge badge-purple mono">PPR=${b.ppr_score.toFixed(2)} · ESS=${b.ess_single.toFixed(2)}</span>
+                <div style="font-size:12px;color:var(--muted);margin-top:4px;">${escapeHtml((b.matched_triples || []).join(" | "))}</div>
+              </div>`
+            )
+            .join("")
+        : `<p class="section-sub">${escapeHtml(latestObj.t3_awakening.reason)}</p>`;
+
+      objHtml = `
+        <div class="card" style="border-color: var(--primary);">
+          <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+            <h3 style="margin:0;">📦 最新交付给 M2 的 InquiryObjective · <span class="mono">${escapeHtml(latestObj.objective_id)}</span></h3>
+            <div class="row">
+              <span class="badge badge-blue">第 ${latestObj.round_index} 轮</span>
+              <span class="badge badge-green">${escapeHtml(latestObj.convergence_track)}</span>
+              <span class="badge badge-purple">${escapeHtml(latestObj.entry_reason)}</span>
+            </div>
+          </div>
+          ${alertHtml}
+          ${dataReqHtml}
+          <div class="route-box">
+            <strong>本轮科学子问题（Problem Statement）：</strong>
+            <div style="margin-top:4px;font-size:14px;color:#fff;">${escapeHtml(latestObj.problem_statement)}</div>
+            <div style="margin-top:6px;font-size:12px;color:var(--muted);">立题依据：${escapeHtml(latestObj.framing_rationale)}</div>
+          </div>
+          <div class="grid-2" style="margin-top:10px;">
+            <div>
+              <h4>最小充分子图（经防幻觉校验）</h4>
+              <div class="mermaid-box"><div class="mermaid" id="m1-mermaid">${escapeHtml(latestObj.minimal_subgraph_mermaid)}</div></div>
+              <div class="mono" style="color:var(--muted);">
+                节点: [${escapeHtml(latestObj.minimal_sufficient_node_ids.join(", "))}]<br/>
+                疑似调节/混杂线索: [${escapeHtml((latestObj.suspected_latent_moderators || []).join(", ") || "无")}]<br/>
+                授权通道: [${escapeHtml((latestObj.allowed_empirical_channels || []).join(", ") || "无")}] · 推荐: <strong>${escapeHtml(latestObj.recommended_channel || "需人工补充")}</strong><br/>
+                Objective Hash: ${escapeHtml(latestObj.objective_hash)}
+              </div>
+            </div>
+            <div>
+              <h4>按需稀疏唤醒的 T3 证据卡片（硬限 3–5 条，实召 ${latestObj.t3_evidence_briefs.length} 条）</h4>
+              <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">${escapeHtml(latestObj.t3_awakening.reason)}</div>
+              ${briefsHtml}
+            </div>
+          </div>
+        </div>`;
+    }
+
+    root.innerHTML = `
+      <div class="card">
+        <h3>📊 候选局部子图认知张力排行榜（确定性 Priority(g)）</h3>
+        <table>
+          <thead><tr><th>Subgraph ID</th><th>标题</th><th>类型</th><th>触发模式</th><th>ū</th><th>Conflict</th><th>Anom</th><th>Stag</th><th>Priority(g)</th></tr></thead>
+          <tbody>${candRows}</tbody>
+        </table>
+      </div>
+      ${objHtml}
+    `;
+
+    if (window.mermaid && document.getElementById("m1-mermaid")) {
+      try {
+        await window.mermaid.run({ nodes: [document.getElementById("m1-mermaid")] });
+      } catch (_) {}
+    }
+  } catch (err) {
+    root.innerHTML = `<div class="card"><span class="status-err">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+// ============================================================
+// TAB 4: KB Inspector, Bitemporal Replay & HippoRAG-2 Recall
 // ============================================================
 document.getElementById("btn-load-kb").addEventListener("click", () => {
   const pid = document.getElementById("kb-project-selector").value;

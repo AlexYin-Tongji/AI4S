@@ -11,11 +11,12 @@
   <header class="topbar">
     <div class="brand">
       <span>🧬 Scientific RSI</span>
-      <span class="pill">V2.0 · M0 + 四层知识库 T0–T3</span>
+      <span class="pill">V2.0 · M0 + M1 + 四层知识库 T0–T3</span>
     </div>
     <nav class="tabs">
       <button class="tab-btn active" data-tab="settings">⚙️ 模型与搜索配置</button>
       <button class="tab-btn" data-tab="m0">🚀 M0 冷启动与 5 卡校准</button>
+      <button class="tab-btn" data-tab="m1">🎯 M1 问题界定</button>
       <button class="tab-btn" data-tab="kb">🧠 四层知识库与审计</button>
     </nav>
   </header>
@@ -185,7 +186,46 @@
       <div id="m0-workspace"></div>
     </section>
 
-    <!-- ==================== TAB 3: KB INSPECTOR ==================== -->
+    <!-- ==================== TAB 3: M1 PROBLEM FRAMING ==================== -->
+    <section id="tab-m1" class="panel-view">
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+          <div>
+            <h2 style="margin-bottom: 2px;">🎯 M1 界定问题 · 局部子图认知张力激活</h2>
+            <div class="section-sub" style="margin: 0;">仅在 M0 冻结 T0 Charter 后解锁：确定性引擎计算 Priority(g) 锁定最高张力子图 → 按需稀疏唤醒 3–5 条 T3 证据 → P-LLM 合成经防幻觉校验的 InquiryObjective 交付 M2。</div>
+          </div>
+          <div class="row">
+            <select id="m1-project-selector" style="width: 260px;"></select>
+            <button class="btn btn-sm" id="btn-load-m1">刷新张力榜</button>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label>M1 入口场景 (Entry Reason)</label>
+            <select id="m1-entry-reason">
+              <option value="NORMAL_ADVANCE">NORMAL_ADVANCE（常规推进 / 首轮界定）</option>
+              <option value="ANOMALY_REENTRY">ANOMALY_REENTRY（模拟 M5 范式异常回退）</option>
+              <option value="FALSIFIED_REFRAME">FALSIFIED_REFRAME（模拟 M5 全假设证伪重构）</option>
+              <option value="CHANNEL_FALLBACK">CHANNEL_FALLBACK（模拟 M4 通道不可行回退）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>排除不可行实证通道（逗号分隔，仅回退测试用）</label>
+            <input type="text" id="m1-infeasible-channels" class="mono" placeholder="例如 OFFLINE_DATA_QUERY" />
+          </div>
+          <div class="field">
+            <label>T3 稀疏唤醒硬上限 (3–5 条)</label>
+            <div class="row">
+              <input type="number" id="m1-top-k" min="3" max="5" value="4" style="width: 80px;" />
+              <button class="btn btn-primary grow" id="btn-run-m1">🎯 执行 M1 问题界定</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="m1-workspace"></div>
+    </section>
+
+    <!-- ==================== TAB 4: KB INSPECTOR ==================== -->
     <section id="tab-kb" class="panel-view">
       <div class="card">
         <div class="row" style="justify-content: space-between;">

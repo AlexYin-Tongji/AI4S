@@ -37,8 +37,9 @@ uv run rsi ui
 # 4. 运行全量单元测试与充电桩 Golden E2E 集成测试（离线可跑）
 uv run pytest -v
 
-# 5. 或通过终端 CLI 启动交互式 M0 冷启动研究
+# 5. 或通过终端 CLI 启动交互式 M0 冷启动与 M1 问题界定
 uv run rsi m0 start "我想研究影响新能源车主选择充电桩的原因有哪些，占比是多少。"
+uv run rsi m1 frame <project_id> --demo
 
 # 6. 检查项目四层知识库与哈希链完整性
 uv run rsi kb inspect <project_id>

@@ -23,12 +23,16 @@ from rsi.m0.schemas import (
     HumanRevisionPatch,
     NodeMergeInstruction,
 )
+from rsi.m1 import CharterNotLockedError, M1EntryReason, M1ProblemFramingPipeline, M1RunRequest
 from rsi.types import CallerContext, HAGDecision, ModuleRole, VariableRole
+from rsi.ui.demo_mock import build_demo_gateway_and_router
 
-app = typer.Typer(name="rsi", help="Scientific RSI: Four-Tier KB & M0 Cold-Start CLI")
+app = typer.Typer(name="rsi", help="Scientific RSI: Four-Tier KB, M0 Cold-Start & M1 Problem Framing CLI")
 m0_app = typer.Typer(help="M0 Cold-Start & Human Alignment Gate commands")
+m1_app = typer.Typer(help="M1 Problem Framing & Local Subgraph Activation commands")
 kb_app = typer.Typer(help="Inspect Four-Tier Knowledge Base & Immutable Ledger")
 app.add_typer(m0_app, name="m0")
+app.add_typer(m1_app, name="m1")
 app.add_typer(kb_app, name="kb")
 
 console = Console()
@@ -177,6 +181,69 @@ def m0_start(
         console.print(Panel.fit("[bold yellow]已按 STOP 路径生成探索性证据综合报告[/bold yellow]"))
         if result.exploratory_report_md:
             console.print(Markdown(result.exploratory_report_md))
+
+
+@m1_app.command("frame")
+def m1_frame(
+    project_id: str = typer.Argument(..., help="已完成 M0 冻结的项目 ID"),
+    entry: M1EntryReason = typer.Option(
+        M1EntryReason.NORMAL_ADVANCE, "--entry", "-e", help="M1 入口场景"
+    ),
+    infeasible_channel: List[str] = typer.Option(
+        [], "--infeasible-channel", help="已不可行的实证通道（可重复传入）"
+    ),
+    top_k: int = typer.Option(4, "--top-k", min=3, max=5, help="T3 按需稀疏唤醒条数 (3-5)"),
+    demo: bool = typer.Option(False, "--demo", help="使用内置离线演示模型"),
+) -> None:
+    """Run Module 1 (Problem Framing) to score subgraphs, sparsely wake T3, and output InquiryObjective."""
+    settings = RSISettings()
+    llm = build_demo_gateway_and_router()[0] if demo else None
+    pipeline = M1ProblemFramingPipeline.from_settings(settings, project_id=project_id, llm=llm)
+    try:
+        obj = asyncio.run(
+            pipeline.run(
+                M1RunRequest(
+                    entry_reason=entry,
+                    infeasible_channels=infeasible_channel,
+                    t3_top_k=top_k,
+                )
+            )
+        )
+    except CharterNotLockedError as exc:
+        console.print(f"[bold red]门控拦截：[/bold red]{exc}")
+        raise typer.Exit(code=1)
+
+    tbl = Table(title=f"M1 候选子图认知张力排名（项目：{project_id} · 第 {obj.round_index} 轮）")
+    tbl.add_column("Subgraph ID", style="cyan")
+    tbl.add_column("类型")
+    tbl.add_column("ū", justify="right")
+    tbl.add_column("Conflict", justify="right")
+    tbl.add_column("Anom", justify="center")
+    tbl.add_column("Stag", justify="right")
+    tbl.add_column("Priority(g)", style="bold green", justify="right")
+    for c in obj.candidate_rankings[:8]:
+        mark = "★ " if c.subgraph_id == obj.selected_subgraph_id else ""
+        tbl.add_row(
+            f"{mark}{c.subgraph_id}",
+            c.kind,
+            f"{c.tension.mean_u:.2f}",
+            f"{c.tension.mean_conflict:.2f}",
+            "YES" if c.tension.has_anomaly else "no",
+            str(c.tension.n_stagnant),
+            f"{c.tension.priority_score:.4f}",
+        )
+    console.print(tbl)
+    console.print(
+        Panel.fit(
+            f"[bold green]InquiryObjective ({obj.objective_id})[/bold green]\n"
+            f"子问题：{obj.problem_statement}\n"
+            f"收敛轨道：{obj.convergence_track.value} | 推荐通道：{obj.recommended_channel}\n"
+            f"最小充分节点：{', '.join(obj.minimal_sufficient_node_ids)}\n"
+            f"稀疏唤醒 T3：{len(obj.t3_evidence_briefs)} 条 | T0 复核警报：{'是' if obj.t0_review_alert else '否'}\n"
+            f"Objective Hash：{obj.objective_hash}",
+            border_style="green",
+        )
+    )
 
 
 @kb_app.command("inspect")
