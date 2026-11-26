@@ -1,0 +1,148 @@
+"""Immutable read-only private data vault with SHA-256 integrity verification."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional
+from uuid import uuid4
+
+from pydantic import BaseModel
+
+from rsi.anchor.camel_guard import CaMeLGuard
+from rsi.types import ActionKind, CallerContext, ResourceKind
+
+
+class DataVaultEntry(BaseModel):
+    dataset_id: str
+    original_filename: str
+    stored_path: str
+    sha256: str
+    size_bytes: int
+    file_format: str
+    row_count: Optional[int] = None
+    columns: List[str] = []
+    missing_rates: Dict[str, float] = {}
+    description: str = ""
+    registered_at: str
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return f"sha256:{h.hexdigest()}"
+
+
+def _profile_csv(path: Path) -> tuple[int, List[str], Dict[str, float]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        columns = list(reader.fieldnames or [])
+        missing: Dict[str, int] = {c: 0 for c in columns}
+        row_count = 0
+        for row in reader:
+            row_count += 1
+            for c in columns:
+                val = row.get(c)
+                if val is None or str(val).strip() == "":
+                    missing[c] += 1
+    rates = {
+        c: round(missing[c] / row_count, 4) if row_count > 0 else 0.0
+        for c in columns
+    }
+    return row_count, columns, rates
+
+
+class ReadOnlyDataVault:
+    """Manages immutable hashed copies of user-provided empirical datasets."""
+
+    def __init__(self, vault_dir: Path) -> None:
+        self.vault_dir = vault_dir
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest_path = self.vault_dir / "manifest.json"
+        if not self.manifest_path.exists():
+            self.manifest_path.write_text("[]", encoding="utf-8")
+
+    def _load_manifest(self) -> List[DataVaultEntry]:
+        raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        return [DataVaultEntry.model_validate(item) for item in raw]
+
+    def _save_manifest(self, entries: List[DataVaultEntry]) -> None:
+        data = [e.model_dump(mode="json") for e in entries]
+        self.manifest_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def mount_file(
+        self,
+        ctx: CallerContext,
+        source_path: Path,
+        description: str = "",
+    ) -> DataVaultEntry:
+        CaMeLGuard.assert_allowed(ctx, ResourceKind.DATA_VAULT, ActionKind.MOUNT_PRIVATE_DATA)
+        src = Path(source_path).resolve()
+        if not src.exists() or not src.is_file():
+            raise FileNotFoundError(f"Private dataset file not found: {src}")
+
+        dataset_id = f"ds_{uuid4().hex[:10]}"
+        ext = src.suffix.lower() or ".bin"
+        dest = (self.vault_dir / f"{dataset_id}{ext}").resolve()
+        shutil.copy2(src, dest)
+        digest = _sha256_file(dest)
+
+        row_count: Optional[int] = None
+        columns: List[str] = []
+        missing_rates: Dict[str, float] = {}
+        if ext == ".csv":
+            row_count, columns, missing_rates = _profile_csv(dest)
+        elif ext == ".json":
+            parsed = json.loads(dest.read_text(encoding="utf-8"))
+            if isinstance(parsed, list):
+                row_count = len(parsed)
+                if parsed and isinstance(parsed[0], dict):
+                    columns = list(parsed[0].keys())
+
+        entry = DataVaultEntry(
+            dataset_id=dataset_id,
+            original_filename=src.name,
+            stored_path=dest.as_posix(),
+            sha256=digest,
+            size_bytes=dest.stat().st_size,
+            file_format=ext.lstrip("."),
+            row_count=row_count,
+            columns=columns,
+            missing_rates=missing_rates,
+            description=description,
+            registered_at=datetime.now(timezone.utc).isoformat(),
+        )
+        entries = self._load_manifest()
+        entries.append(entry)
+        self._save_manifest(entries)
+        return entry
+
+    def list_entries(self, ctx: CallerContext) -> List[DataVaultEntry]:
+        CaMeLGuard.assert_allowed(ctx, ResourceKind.DATA_VAULT, ActionKind.READ)
+        return self._load_manifest()
+
+    def get_verified_path(self, ctx: CallerContext, dataset_id: str) -> Path:
+        """Return dataset path only after verifying its SHA-256 matches the immutable manifest."""
+        CaMeLGuard.assert_allowed(ctx, ResourceKind.DATA_VAULT, ActionKind.READ)
+        for entry in self._load_manifest():
+            if entry.dataset_id == dataset_id:
+                path = Path(entry.stored_path)
+                if not path.exists():
+                    raise FileNotFoundError(f"Vault file missing for {dataset_id}: {path}")
+                actual_hash = _sha256_file(path)
+                if actual_hash != entry.sha256:
+                    raise RuntimeError(
+                        f"Data vault integrity violation for {dataset_id}: "
+                        f"expected {entry.sha256}, got {actual_hash}"
+                    )
+                return path
+        raise KeyError(f"Unknown dataset_id: {dataset_id}")
