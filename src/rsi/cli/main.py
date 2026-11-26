@@ -24,15 +24,18 @@ from rsi.m0.schemas import (
     NodeMergeInstruction,
 )
 from rsi.m1 import CharterNotLockedError, M1EntryReason, M1ProblemFramingPipeline, M1RunRequest
+from rsi.m2 import M2HypothesisPipeline, M2RunRequest, MissingObjectiveError
 from rsi.types import CallerContext, HAGDecision, ModuleRole, VariableRole
 from rsi.ui.demo_mock import build_demo_gateway_and_router
 
-app = typer.Typer(name="rsi", help="Scientific RSI: Four-Tier KB, M0 Cold-Start & M1 Problem Framing CLI")
+app = typer.Typer(name="rsi", help="Scientific RSI: Four-Tier KB & Bi-Level Discovery CLI")
 m0_app = typer.Typer(help="M0 Cold-Start & Human Alignment Gate commands")
 m1_app = typer.Typer(help="M1 Problem Framing & Local Subgraph Activation commands")
+m2_app = typer.Typer(help="M2 Candidate Hypothesis Generation & Preregistration commands")
 kb_app = typer.Typer(help="Inspect Four-Tier Knowledge Base & Immutable Ledger")
 app.add_typer(m0_app, name="m0")
 app.add_typer(m1_app, name="m1")
+app.add_typer(m2_app, name="m2")
 app.add_typer(kb_app, name="kb")
 
 console = Console()
@@ -241,6 +244,52 @@ def m1_frame(
             f"最小充分节点：{', '.join(obj.minimal_sufficient_node_ids)}\n"
             f"稀疏唤醒 T3：{len(obj.t3_evidence_briefs)} 条 | T0 复核警报：{'是' if obj.t0_review_alert else '否'}\n"
             f"Objective Hash：{obj.objective_hash}",
+            border_style="green",
+        )
+    )
+
+
+@m2_app.command("propose")
+def m2_propose(
+    project_id: str = typer.Argument(..., help="已完成 M1 问题界定的项目 ID"),
+    objective_id: Optional[str] = typer.Option(None, "--objective", "-o", help="指定 M1 Objective ID（默认最新）"),
+    supersedes_id: Optional[str] = typer.Option(None, "--supersedes", help="显式指定替代的历史 HypothesisSet ID"),
+    demo: bool = typer.Option(False, "--demo", help="使用内置离线演示模型"),
+) -> None:
+    """Run Module 2: generate competing hypotheses + H0, verify in prior sandbox, dedup, critique & lock SHA-256."""
+    settings = RSISettings()
+    llm = build_demo_gateway_and_router()[0] if demo else None
+    pipeline = M2HypothesisPipeline.from_settings(settings, project_id=project_id, llm=llm)
+    try:
+        pkg = asyncio.run(
+            pipeline.run(M2RunRequest(objective_id=objective_id, supersedes_id=supersedes_id))
+        )
+    except (CharterNotLockedError, MissingObjectiveError) as exc:
+        console.print(f"[bold red]门控拦截：[/bold red]{exc}")
+        raise typer.Exit(code=1)
+
+    hs = pkg.hypothesis_set
+    tbl = Table(title=f"M2 不可变预注册竞争假设群 ({hs.hypothesis_set_id})")
+    tbl.add_column("HID", style="cyan")
+    tbl.add_column("角色")
+    tbl.add_column("先验权重", justify="right")
+    tbl.add_column("探针分布 p(y|H,ξ)")
+    tbl.add_column("模型路径")
+    for h in hs.competing_hypotheses:
+        tbl.add_row(
+            h.hid,
+            h.role.value,
+            f"{h.prior_weight:.2f}",
+            str([round(x, 3) for x in h.probe_predictive_dist]),
+            h.model_program_ref,
+        )
+    console.print(tbl)
+    console.print(
+        Panel.fit(
+            f"[bold green]已锁定 T2 预注册账本[/bold green]\n"
+            f"Preregistration Hash: {hs.preregistration_hash}\n"
+            f"Parent Objective    : {pkg.parent_objective_id}\n"
+            f"反方审查结论        : {pkg.critique_report.verdict}（修订 {pkg.revision_rounds_used} 轮）",
             border_style="green",
         )
     )

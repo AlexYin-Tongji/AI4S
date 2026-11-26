@@ -199,6 +199,9 @@ class CompetingHypothesis(BaseModel):
     prior_weight: float
     falsifiable_predictions: List[FalsifiablePrediction] = Field(default_factory=list)
     auxiliary_assumptions: List[str] = Field(default_factory=list)
+    baseline_marginals: Dict[str, Any] = Field(default_factory=dict)
+    program_sha256: Optional[str] = None
+    probe_predictive_dist: List[float] = Field(default_factory=list)
 
 
 class HypothesisSet(BaseModel):
@@ -207,6 +210,10 @@ class HypothesisSet(BaseModel):
     competing_hypotheses: List[CompetingHypothesis]
     preregistration_hash: Optional[str] = None
     supersedes_id: Optional[str] = None
+    parent_objective_id: Optional[str] = None
+    parent_objective_hash: Optional[str] = None
+    dedup_summary: Dict[str, Any] = Field(default_factory=dict)
+    critique_summary: Dict[str, Any] = Field(default_factory=dict)
     created_at: str = Field(default_factory=_utc_now)
     audit_scores: List[Dict[str, Any]] = Field(default_factory=list)
 

@@ -63,6 +63,9 @@ function switchTab(tabName) {
   if (tabName === "m1" && appState.currentProjectId) {
     loadM1Workbench(appState.currentProjectId);
   }
+  if (tabName === "m2" && appState.currentProjectId) {
+    loadM2Workbench(appState.currentProjectId);
+  }
 }
 
 // ============================================================
@@ -380,12 +383,14 @@ async function refreshProjects(selectId = null) {
 
   document.getElementById("project-selector").innerHTML = opts;
   document.getElementById("m1-project-selector").innerHTML = opts;
+  document.getElementById("m2-project-selector").innerHTML = opts;
   document.getElementById("kb-project-selector").innerHTML = opts;
 
   const target = selectId || appState.currentProjectId || (appState.projects[0]?.project_id ?? null);
   if (target) {
     document.getElementById("project-selector").value = target;
     document.getElementById("m1-project-selector").value = target;
+    document.getElementById("m2-project-selector").value = target;
     document.getElementById("kb-project-selector").value = target;
     appState.currentProjectId = target;
   }
@@ -929,6 +934,7 @@ async function loadM1Workbench(projectId) {
               <span class="badge badge-blue">第 ${latestObj.round_index} 轮</span>
               <span class="badge badge-green">${escapeHtml(latestObj.convergence_track)}</span>
               <span class="badge badge-purple">${escapeHtml(latestObj.entry_reason)}</span>
+              <button class="btn btn-primary btn-sm" onclick="switchTab('m2')">➡️ 进入 M2 预注册假设</button>
             </div>
           </div>
           ${alertHtml}
@@ -980,7 +986,173 @@ async function loadM1Workbench(projectId) {
 }
 
 // ============================================================
-// TAB 4: KB Inspector, Bitemporal Replay & HippoRAG-2 Recall
+// TAB 4: M2 Competing Hypotheses & Immutable Preregistration
+// ============================================================
+document.getElementById("btn-load-m2").addEventListener("click", () => {
+  const pid = document.getElementById("m2-project-selector").value;
+  if (pid) loadM2Workbench(pid);
+});
+
+document.getElementById("m2-project-selector").addEventListener("change", (e) => {
+  if (e.target.value) {
+    appState.currentProjectId = e.target.value;
+    loadM2Workbench(e.target.value);
+  }
+});
+
+document.getElementById("btn-run-m2").addEventListener("click", async () => {
+  const pid = document.getElementById("m2-project-selector").value;
+  if (!pid) return toast("请先选择项目", true);
+  const btn = document.getElementById("btn-run-m2");
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在生成模型代码、执行无网沙盒自检、去重、匿名反方审查并锁 SHA-256...";
+  try {
+    const objId = document.getElementById("m2-objective-selector").value || null;
+    const res = await apiJson(`/api/projects/${encodeURIComponent(pid)}/m2/propose`, {
+      method: "POST",
+      body: JSON.stringify({
+        objective_id: objId,
+        tau_sim: Number(document.getElementById("m2-tau-sim").value || 0.88),
+        tau_pred: Number(document.getElementById("m2-tau-pred").value || 0.05),
+        enable_adversary: true,
+      }),
+    });
+    toast(`M2 预注册锁定成功：${res.package.hypothesis_set.hypothesis_set_id}`);
+    await loadM2Workbench(pid);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🧪 生成竞争假设并锁定 SHA-256 预注册";
+  }
+});
+
+async function loadM2Workbench(projectId) {
+  const root = document.getElementById("m2-workspace");
+  try {
+    const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/m2`);
+    const objSel = document.getElementById("m2-objective-selector");
+    objSel.innerHTML = data.objectives.length
+      ? data.objectives
+          .slice()
+          .reverse()
+          .map(
+            (o) =>
+              `<option value="${escapeHtml(o.objective_id)}">R${o.round_index} · ${escapeHtml(o.objective_id)} · ${escapeHtml(o.selected_subgraph_title.slice(0, 24))}</option>`
+          )
+          .join("")
+      : `<option value="">（请先在 M1 生成 InquiryObjective）</option>`;
+
+    if (!data.has_objectives) {
+      root.innerHTML = `
+        <div class="card" style="border-color: var(--amber);">
+          <h3 style="color: var(--amber);">🔒 M2 门控拦截：尚未生成 M1 InquiryObjective</h3>
+          <p>请先进入 M1 问题界定锁定局部子问题与稀疏 T3 证据，再进入 M2 预注册竞争假设。</p>
+          <button class="btn btn-primary btn-sm" onclick="switchTab('m1')">前往 M1 问题界定</button>
+        </div>`;
+      return;
+    }
+
+    if (!data.hypothesis_sets.length) {
+      root.innerHTML = `<div class="card"><p class="section-sub">尚未有已预注册的竞争假设群。点击上方按钮即可生成 H0 + 互斥机理假设并锁定 SHA-256。</p></div>`;
+      return;
+    }
+
+    const latest = data.hypothesis_sets[data.hypothesis_sets.length - 1];
+    const crit = latest.critique_summary || {};
+    const dedup = latest.dedup_summary || {};
+
+    const hypCards = latest.competing_hypotheses
+      .map((h) => {
+        const isNull = h.role === "NULL_BASELINE";
+        const code = data.model_codes[h.model_program_ref] || "";
+        const preds = (h.falsifiable_predictions || [])
+          .map((p) => `<li><strong>${escapeHtml(p.metric)}</strong>: ${escapeHtml(p.severe_falsification_rule)}</li>`)
+          .join("");
+        return `
+          <div class="provider-card" style="border-color:${isNull ? "var(--amber)" : "var(--primary)"};">
+            <div class="provider-header">
+              <div class="row">
+                <strong>${escapeHtml(h.hid)}</strong>
+                <span class="badge ${isNull ? "badge-amber" : "badge-blue"}">${escapeHtml(h.role)}</span>
+                <span class="badge badge-green">先验权重 P(H) = ${(h.prior_weight * 100).toFixed(1)}%</span>
+                <span class="badge badge-purple mono">探针分布: [${(h.probe_predictive_dist || []).map((x) => x.toFixed(2)).join(", ")}]</span>
+              </div>
+              <span class="mono" style="color:var(--muted);">${escapeHtml((h.program_sha256 || "").slice(0, 22))}...</span>
+            </div>
+            <p style="margin:4px 0 8px;">${escapeHtml(h.summary)}</p>
+            <div class="grid-2" style="font-size:12px;">
+              <div><strong>严苛可证伪预测：</strong><ul style="margin:4px 0;padding-left:18px;">${preds || "<li>无</li>"}</ul></div>
+              <div>
+                <strong>辅助假设：</strong>${escapeHtml((h.auxiliary_assumptions || []).join("；") || "无")}<br/>
+                <strong>基准边缘分布：</strong><span class="mono">${escapeHtml(JSON.stringify(h.baseline_marginals || {}))}</span>
+              </div>
+            </div>
+            <details style="margin-top:8px;">
+              <summary style="cursor:pointer;color:var(--primary);font-size:12px;">查看无网沙盒自检通过的前向模型源码 (${escapeHtml(h.model_program_ref)})</summary>
+              <pre class="pre-box mono" style="margin-top:6px;">${escapeHtml(code)}</pre>
+            </details>
+          </div>`;
+      })
+      .join("");
+
+    const jsMatrix = dedup.pairwise_js_matrix || {};
+    const hids = Object.keys(jsMatrix);
+    const jsTable = hids.length
+      ? `<table><thead><tr><th>JS (bits)</th>${hids.map((id) => `<th class="mono">${escapeHtml(id)}</th>`).join("")}</tr></thead><tbody>` +
+        hids
+          .map(
+            (r) =>
+              `<tr><td class="mono"><strong>${escapeHtml(r)}</strong></td>${hids.map((c) => `<td>${Number(jsMatrix[r]?.[c] ?? 0).toFixed(4)}</td>`).join("")}</tr>`
+          )
+          .join("") +
+        `</tbody></table>`
+      : "";
+
+    const findingsHtml = (crit.findings || []).length
+      ? (crit.findings || [])
+          .map(
+            (f) =>
+              `<div class="route-box"><strong>[${escapeHtml(f.candidate_alias)}] ${escapeHtml(f.category)} (${escapeHtml(f.severity)})</strong><div>${escapeHtml(f.message)}</div><div style="font-size:12px;color:var(--green);">建议：${escapeHtml(f.suggestion)}</div></div>`
+          )
+          .join("")
+      : `<p class="section-sub">无重大问题。</p>`;
+
+    root.innerHTML = `
+      <div class="card" style="border-color: var(--green);">
+        <div class="row" style="justify-content:space-between;">
+          <h3 style="margin:0;color:var(--green);">🔒 T2 不可变预注册锁：${escapeHtml(latest.hypothesis_set_id)}</h3>
+          <span class="badge badge-purple">历史预注册版本数：${data.hypothesis_sets.length}</span>
+        </div>
+        <div class="mono" style="margin-top:8px;color:#cbd5e1;">
+          Preregistration Hash: <strong>${escapeHtml(latest.preregistration_hash)}</strong><br/>
+          Parent Objective: ${escapeHtml(latest.parent_objective_id || "-")} · Supersedes: ${escapeHtml(latest.supersedes_id || "首版")}
+        </div>
+      </div>
+      <div class="card">
+        <h3>互斥竞争假设群（独立 H0 + 竞争机理 + 沙盒通过模型）</h3>
+        ${hypCards}
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>先验偏移去重与组内探针 JS 散度矩阵</h3>
+          <div style="margin-bottom:8px;">状态：<span class="badge ${dedup.all_passed ? "badge-green" : "badge-red"}">${dedup.all_passed ? "PASSED" : "REJECTED"}</span></div>
+          ${jsTable}
+        </div>
+        <div class="card">
+          <h3>洁净上下文匿名反方审查报告</h3>
+          <div style="margin-bottom:8px;">结论：<span class="badge badge-blue">${escapeHtml(crit.verdict || "N/A")}</span> · ${escapeHtml(crit.summary || "")}</div>
+          ${findingsHtml}
+        </div>
+      </div>
+    `;
+  } catch (err) {
+    root.innerHTML = `<div class="card"><span class="status-err">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+// ============================================================
+// TAB 5: KB Inspector, Bitemporal Replay & HippoRAG-2 Recall
 // ============================================================
 document.getElementById("btn-load-kb").addEventListener("click", () => {
   const pid = document.getElementById("kb-project-selector").value;

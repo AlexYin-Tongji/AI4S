@@ -11,13 +11,14 @@
   <header class="topbar">
     <div class="brand">
       <span>🧬 Scientific RSI</span>
-      <span class="pill">V2.0 · M0 + M1 + 四层知识库 T0–T3</span>
+      <span class="pill">V2.0 · M0–M2 + 四层知识库 T0–T3</span>
     </div>
     <nav class="tabs">
       <button class="tab-btn active" data-tab="settings">⚙️ 模型与搜索配置</button>
-      <button class="tab-btn" data-tab="m0">🚀 M0 冷启动与 5 卡校准</button>
+      <button class="tab-btn" data-tab="m0">🚀 M0 冷启动</button>
       <button class="tab-btn" data-tab="m1">🎯 M1 问题界定</button>
-      <button class="tab-btn" data-tab="kb">🧠 四层知识库与审计</button>
+      <button class="tab-btn" data-tab="m2">🧪 M2 竞争假设</button>
+      <button class="tab-btn" data-tab="kb">🧠 四层知识库</button>
     </nav>
   </header>
 
@@ -225,7 +226,40 @@
       <div id="m1-workspace"></div>
     </section>
 
-    <!-- ==================== TAB 4: KB INSPECTOR ==================== -->
+    <!-- ==================== TAB 4: M2 HYPOTHESIS & PREREGISTRATION ==================== -->
+    <section id="tab-m2" class="panel-view">
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+          <div>
+            <h2 style="margin-bottom: 2px;">🧪 M2 提出竞争假设群与不可变 SHA-256 预注册</h2>
+            <div class="section-sub" style="margin: 0;">强制独立 H0 + ≥2 互斥机理 · 无网无数据 AST 沙盒先验自检 · 语义余弦/探针 JS 去重 · 匿名反方盲审 · 锁入不可变 T2 账本。</div>
+          </div>
+          <div class="row">
+            <select id="m2-project-selector" style="width: 240px;"></select>
+            <button class="btn btn-sm" id="btn-load-m2">刷新</button>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label>绑定 M1 InquiryObjective</label>
+            <select id="m2-objective-selector"></select>
+          </div>
+          <div class="field">
+            <label>去重阈值（τ_sim 余弦 / τ_pred JS bits）</label>
+            <div class="row">
+              <input type="number" id="m2-tau-sim" value="0.88" step="0.02" min="0.5" max="0.99" style="width:90px;" />
+              <input type="number" id="m2-tau-pred" value="0.05" step="0.01" min="0.0" max="0.5" style="width:90px;" />
+            </div>
+          </div>
+          <div class="field" style="padding-top: 20px;">
+            <button class="btn btn-primary" id="btn-run-m2" style="width:100%;">🧪 生成竞争假设并锁定 SHA-256 预注册</button>
+          </div>
+        </div>
+      </div>
+      <div id="m2-workspace"></div>
+    </section>
+
+    <!-- ==================== TAB 5: KB INSPECTOR ==================== -->
     <section id="tab-kb" class="panel-view">
       <div class="card">
         <div class="row" style="justify-content: space-between;">

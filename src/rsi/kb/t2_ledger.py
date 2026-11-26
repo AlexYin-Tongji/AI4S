@@ -112,6 +112,8 @@ class T2HypothesisLedger:
             "paradigm": hset.paradigm.value,
             "competing_hypotheses": [h.model_dump(mode="json") for h in hset.competing_hypotheses],
             "supersedes_id": hset.supersedes_id,
+            "parent_objective_id": hset.parent_objective_id,
+            "parent_objective_hash": hset.parent_objective_hash,
         }
         prereg_hash = canonical_hash(lock_material)
         locked = hset.model_copy(update={"preregistration_hash": prereg_hash})

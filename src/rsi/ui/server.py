@@ -23,6 +23,13 @@ from rsi.m0.pipeline import M0ColdStartPipeline
 from rsi.m0.schemas import HumanRevisionPatch
 from rsi.m1.pipeline import CharterNotLockedError, M1ProblemFramingPipeline
 from rsi.m1.schemas import M1EntryReason, M1RunRequest
+from rsi.m2.pipeline import (
+    DuplicateHypothesisError,
+    M2HypothesisPipeline,
+    MissingObjectiveError,
+    SandboxValidationError,
+)
+from rsi.m2.schemas import M2RunRequest
 from rsi.types import CallerContext, ModuleRole
 from rsi.ui.demo_mock import build_demo_gateway_and_router
 from rsi.ui.settings_store import (
@@ -71,6 +78,16 @@ class M1FrameAPIRequest(BaseModel):
     infeasible_channels: List[str] = Field(default_factory=list)
     force_subgraph_id: Optional[str] = None
     t3_top_k: int = Field(default=4, ge=3, le=5)
+    notes: str = ""
+    demo_mode: Optional[bool] = None
+
+
+class M2ProposeAPIRequest(BaseModel):
+    objective_id: Optional[str] = None
+    supersedes_id: Optional[str] = None
+    tau_sim: float = Field(default=0.88, gt=0.0, lt=1.0)
+    tau_pred: float = Field(default=0.05, ge=0.0, le=1.0)
+    enable_adversary: bool = True
     notes: str = ""
     demo_mode: Optional[bool] = None
 
@@ -489,5 +506,72 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
         pipeline = _build_m1_pipeline(project_id, demo_mode=True)
         return {"objectives": [o.model_dump(mode="json") for o in pipeline.tracker.list_objectives()]}
+
+    # ============================================================
+    # 5. Module 2 (M2): Competing Hypotheses & Immutable Preregistration
+    # ============================================================
+    def _build_m2_pipeline(project_id: str, demo_mode: bool) -> M2HypothesisPipeline:
+        runtime = store.to_runtime_rsi_settings()
+        if demo_mode:
+            gw, _ = build_demo_gateway_and_router()
+            return M2HypothesisPipeline.from_settings(runtime, project_id=project_id, llm=gw)
+        if not runtime.pllm_api_key and "127.0.0.1" not in runtime.pllm_base_url and "localhost" not in runtime.pllm_base_url:
+            raise HTTPException(status_code=400, detail="尚未配置 P-LLM API Key。")
+        return M2HypothesisPipeline.from_settings(runtime, project_id=project_id)
+
+    @app.get("/api/projects/{project_id}/m2")
+    async def get_m2_overview(project_id: str) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        pipeline = _build_m2_pipeline(project_id, demo_mode=True)
+        m2_ctx = CallerContext(role=ModuleRole.M2)
+        objectives = pipeline.m1_tracker.list_objectives()
+        hsets = pipeline.kb.t2.list_hypothesis_sets(m2_ctx)
+        # Attach model source code previews safely from projects/<pid>/models/
+        code_map: Dict[str, str] = {}
+        for hs in hsets:
+            for h in hs.competing_hypotheses:
+                p = (pdir / h.model_program_ref).resolve()
+                if p.exists() and p.is_relative_to(pdir.resolve()):
+                    code_map[h.model_program_ref] = p.read_text(encoding="utf-8")
+        return {
+            "project_id": project_id,
+            "has_objectives": bool(objectives),
+            "objectives": [o.model_dump(mode="json") for o in objectives],
+            "hypothesis_sets": [hs.model_dump(mode="json") for hs in hsets],
+            "model_codes": code_map,
+        }
+
+    @app.post("/api/projects/{project_id}/m2/propose")
+    async def run_m2_propose(project_id: str, req: M2ProposeAPIRequest) -> Dict[str, Any]:
+        pdir = effective_data_dir / "projects" / project_id
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        meta = (
+            json.loads(_project_meta_path(project_id).read_text(encoding="utf-8"))
+            if _project_meta_path(project_id).exists()
+            else {}
+        )
+        demo_mode = bool(meta.get("demo_mode", False)) if req.demo_mode is None else req.demo_mode
+        pipeline = _build_m2_pipeline(project_id, demo_mode=demo_mode)
+        try:
+            pkg = await pipeline.run(
+                M2RunRequest(
+                    objective_id=req.objective_id,
+                    supersedes_id=req.supersedes_id,
+                    tau_sim=req.tau_sim,
+                    tau_pred=req.tau_pred,
+                    enable_adversary=req.enable_adversary,
+                    notes=req.notes,
+                )
+            )
+        except (CharterNotLockedError, MissingObjectiveError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (DuplicateHypothesisError, SandboxValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"M2 预注册执行失败：{exc}") from exc
+        return {"ok": True, "package": pkg.model_dump(mode="json")}
 
     return app

@@ -330,6 +330,122 @@ def build_demo_gateway_and_router() -> tuple[LLMGateway, CompositeSearchRouter]:
                 ensure_ascii=False,
             )
 
+        if tag in ("m2_generator", "m2_reviser"):
+            h0_code = (
+                "import numpy as np\n"
+                "def sample_prior_predictive(probe_design, n_samples=200, seed=42):\n"
+                "    j = len(probe_design)\n"
+                "    return [1.0 / j] * j\n"
+            )
+            h1_code = (
+                "import numpy as np\n"
+                "def sample_prior_predictive(probe_design, n_samples=200, seed=42):\n"
+                "    rng = np.random.default_rng(seed)\n"
+                "    X = np.asarray(probe_design, dtype=float)\n"
+                "    # Homogeneous fixed linear MNL: cost(-), power(+), availability(+), reliability(+)\n"
+                "    betas = rng.normal(loc=[-1.1, 0.9, 0.7, 0.4], scale=[0.12, 0.12, 0.12, 0.10], size=(n_samples, X.shape[1]))\n"
+                "    logits = X @ betas.T\n"
+                "    logits -= np.max(logits, axis=0, keepdims=True)\n"
+                "    probs = np.exp(logits)\n"
+                "    probs /= np.sum(probs, axis=0, keepdims=True)\n"
+                "    return np.mean(probs, axis=1).tolist()\n"
+            )
+            h2_code = (
+                "import numpy as np\n"
+                "def sample_prior_predictive(probe_design, n_samples=200, seed=42):\n"
+                "    rng = np.random.default_rng(seed)\n"
+                "    X = np.asarray(probe_design, dtype=float)\n"
+                "    # Heterogeneous Mixed Logit modulated by SOC urgency (low-SOC urgent vs daily)\n"
+                "    urgent = rng.random(n_samples) < 0.45\n"
+                "    betas = np.where(\n"
+                "        urgent[:, None],\n"
+                "        rng.normal(loc=[-0.25, 2.2, 1.8, 0.6], scale=0.18, size=(n_samples, X.shape[1])),\n"
+                "        rng.normal(loc=[-2.0, 0.35, 0.3, 0.2], scale=0.18, size=(n_samples, X.shape[1])),\n"
+                "    )\n"
+                "    logits = X @ betas.T\n"
+                "    logits -= np.max(logits, axis=0, keepdims=True)\n"
+                "    probs = np.exp(logits)\n"
+                "    probs /= np.sum(probs, axis=0, keepdims=True)\n"
+                "    return np.mean(probs, axis=1).tolist()\n"
+            )
+            return json.dumps(
+                {
+                    "competing_hypotheses": [
+                        {
+                            "hid": "H0_uniform_null",
+                            "role": "NULL_BASELINE",
+                            "summary": "所有候选因素对充电桩选择效用无显著差异（等权无解释力基线 MNL 模型）",
+                            "prior_weight": 0.15,
+                            "falsifiable_predictions": [
+                                {
+                                    "metric": "out_of_sample_log_loss",
+                                    "severe_falsification_rule": "任一机理模型相对 H0 的 BF_m0 > 10 且 5折 ELPD 提升 > 4*SE",
+                                }
+                            ],
+                            "auxiliary_assumptions": ["选择集独立无关方案假设 IIA 成立"],
+                            "baseline_marginals": {"choice_uniform": "1/J over J station options (source: symmetry baseline)"},
+                            "model_program_code": h0_code,
+                        },
+                        {
+                            "hid": "H1_homogeneous_mnl",
+                            "role": "COMPETING_MECHANISM",
+                            "summary": "一二线私家车主体同质：综合费用、快充功率、桩位空闲率与设备完好率呈固定线性效用权重",
+                            "prior_weight": 0.40,
+                            "falsifiable_predictions": [
+                                {
+                                    "metric": "out_of_sample_log_loss_vs_H0",
+                                    "severe_falsification_rule": "5折交叉验证 ELPD_diff < 2*SE 或各因素 RI 95% HDI 全部落入等权 ROPE",
+                                }
+                            ],
+                            "auxiliary_assumptions": ["样本群体无显著潜类别异质性", "属性间无严重多重共线性"],
+                            "baseline_marginals": {
+                                "total_cost": "N(1.45, 0.35) RMB/kWh (source: T3 EVCIPA 2025)",
+                                "fast_power": "N(120, 45) kW (source: T3 UrbanEV-Charge2025)",
+                            },
+                            "model_program_code": h1_code,
+                        },
+                        {
+                            "hid": "H2_heterogeneous_mixed_logit",
+                            "role": "COMPETING_MECHANISM",
+                            "summary": "存在显著异质性调节（受剩余电量 SOC 紧迫度调制）：低 SOC 紧急补能时快充功率与排队权重骤升，日常补能时综合费用主导",
+                            "prior_weight": 0.45,
+                            "falsifiable_predictions": [
+                                {
+                                    "metric": "interaction_coef_SOC_x_WaitTime",
+                                    "severe_falsification_rule": "交互项系数的 95% HDI 完全落入 ROPE [-0.05, 0.05] 且相对 H1 的 BF_21 < 1/3",
+                                }
+                            ],
+                            "auxiliary_assumptions": ["调研/订单中的 SOC 紧迫度记录无系统性测量偏倚"],
+                            "baseline_marginals": {
+                                "soc_urgent_share": "Bernoulli(0.45) (source: T3 Applied Energy 2025)",
+                                "total_cost": "N(1.45, 0.35) RMB/kWh",
+                            },
+                            "model_program_code": h2_code,
+                        },
+                    ],
+                    "design_notes": "基于 M1 界定子图与 T3 异质性证据构建独立 H0 + 同质 MNL + SOC 调节 Mixed Logit 竞争假设群。",
+                },
+                ensure_ascii=False,
+            )
+
+        if tag == "m2_adversary":
+            return json.dumps(
+                {
+                    "verdict": "MINOR_NOTES",
+                    "findings": [
+                        {
+                            "candidate_alias": "Candidate_B",
+                            "severity": "LOW",
+                            "category": "HIDDEN_ASSUMPTION",
+                            "message": "同质 MNL 隐含 IIA 假设，在充电站品牌高度相似时可能产生替代偏差。",
+                            "suggestion": "在 M5 审计阶段需对比 H1 与 H2 的留出集 ELPD 与残差子群异质性。",
+                        }
+                    ],
+                    "summary": "三个候选假设均具备清晰可证伪预测、独立非稻草人 H0 基线及显著探针预测区分度，建议放行预注册。",
+                },
+                ensure_ascii=False,
+            )
+
         return "{}"
 
     def q_handler(messages: Sequence[LLMMessage], tag: str | None) -> str:
