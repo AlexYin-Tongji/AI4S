@@ -5,16 +5,30 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import shutil
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 from uuid import uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from rsi.anchor.camel_guard import CaMeLGuard
 from rsi.types import ActionKind, CallerContext, ResourceKind
+
+
+class PublicDatasetProvenance(BaseModel):
+    catalog_url: str
+    download_url: str
+    license_id: str
+    objective_id: str
+    source_title: str
+    source_evidence: str = ""
+    column_mapping: Dict[str, str]
+    column_units: Dict[str, str] = Field(default_factory=dict)
 
 
 class DataVaultEntry(BaseModel):
@@ -29,6 +43,15 @@ class DataVaultEntry(BaseModel):
     missing_rates: Dict[str, float] = {}
     description: str = ""
     registered_at: str
+    source_kind: Literal["private_upload", "public_catalog"] = "private_upload"
+    catalog_url: Optional[str] = None
+    download_url: Optional[str] = None
+    license_id: Optional[str] = None
+    objective_id: Optional[str] = None
+    source_title: Optional[str] = None
+    source_evidence: Optional[str] = None
+    column_mapping: Dict[str, str] = Field(default_factory=dict)
+    column_units: Dict[str, str] = Field(default_factory=dict)
 
 
 def _sha256_file(path: Path) -> str:
@@ -66,7 +89,22 @@ class ReadOnlyDataVault:
         self.vault_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.vault_dir / "manifest.json"
         if not self.manifest_path.exists():
-            self.manifest_path.write_text("[]", encoding="utf-8")
+            with self._manifest_writer():
+                if not self.manifest_path.exists():
+                    self._save_manifest([])
+
+    @contextmanager
+    def _manifest_writer(self):
+        """Serialize atomic manifest replacements across CLI and web mounts."""
+        with (self.vault_dir / ".manifest.lock").open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
 
     def _load_manifest(self) -> List[DataVaultEntry]:
         raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -74,16 +112,30 @@ class ReadOnlyDataVault:
 
     def _save_manifest(self, entries: List[DataVaultEntry]) -> None:
         data = [e.model_dump(mode="json") for e in entries]
-        self.manifest_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.vault_dir, delete=False) as handle:
+            staging = Path(handle.name)
+            try:
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            except BaseException:
+                handle.close()
+                staging.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(staging, self.manifest_path)
+        finally:
+            staging.unlink(missing_ok=True)
 
     def mount_file(
         self,
         ctx: CallerContext,
         source_path: Path,
         description: str = "",
+        *,
+        public_source: Optional[PublicDatasetProvenance] = None,
+        original_filename: Optional[str] = None,
+        expected_sha256: Optional[str] = None,
     ) -> DataVaultEntry:
         CaMeLGuard.assert_allowed(ctx, ResourceKind.DATA_VAULT, ActionKind.MOUNT_PRIVATE_DATA)
         src = Path(source_path).resolve()
@@ -93,37 +145,43 @@ class ReadOnlyDataVault:
         dataset_id = f"ds_{uuid4().hex[:10]}"
         ext = src.suffix.lower() or ".bin"
         dest = (self.vault_dir / f"{dataset_id}{ext}").resolve()
-        shutil.copy2(src, dest)
-        digest = _sha256_file(dest)
-
-        row_count: Optional[int] = None
-        columns: List[str] = []
-        missing_rates: Dict[str, float] = {}
-        if ext == ".csv":
-            row_count, columns, missing_rates = _profile_csv(dest)
-        elif ext == ".json":
-            parsed = json.loads(dest.read_text(encoding="utf-8"))
-            if isinstance(parsed, list):
-                row_count = len(parsed)
-                if parsed and isinstance(parsed[0], dict):
-                    columns = list(parsed[0].keys())
-
-        entry = DataVaultEntry(
-            dataset_id=dataset_id,
-            original_filename=src.name,
-            stored_path=dest.as_posix(),
-            sha256=digest,
-            size_bytes=dest.stat().st_size,
-            file_format=ext.lstrip("."),
-            row_count=row_count,
-            columns=columns,
-            missing_rates=missing_rates,
-            description=description,
-            registered_at=datetime.now(timezone.utc).isoformat(),
-        )
-        entries = self._load_manifest()
-        entries.append(entry)
-        self._save_manifest(entries)
+        try:
+            shutil.copyfile(src, dest)
+            digest = _sha256_file(dest)
+            if expected_sha256 is not None and digest != expected_sha256:
+                raise ValueError(f"归档时输入文件发生变化，请等待写入完成后重试：{src.name}")
+            row_count: Optional[int] = None
+            columns: List[str] = []
+            missing_rates: Dict[str, float] = {}
+            if ext == ".csv":
+                row_count, columns, missing_rates = _profile_csv(dest)
+            elif ext == ".json":
+                parsed = json.loads(dest.read_text(encoding="utf-8"))
+                if isinstance(parsed, list):
+                    row_count = len(parsed)
+                    if parsed and isinstance(parsed[0], dict):
+                        columns = list(parsed[0].keys())
+            entry = DataVaultEntry(
+                dataset_id=dataset_id, original_filename=original_filename or src.name,
+                stored_path=dest.as_posix(), sha256=digest, size_bytes=dest.stat().st_size,
+                file_format=ext.lstrip("."), row_count=row_count, columns=columns, missing_rates=missing_rates,
+                description=description, registered_at=datetime.now(timezone.utc).isoformat(),
+                source_kind="public_catalog" if public_source else "private_upload",
+                **(public_source.model_dump() if public_source else {}),
+            )
+            with self._manifest_writer():
+                entries = self._load_manifest()
+                for previous in entries if public_source else []:
+                    if (previous.source_kind == "public_catalog" and previous.sha256 == digest
+                        and previous.objective_id == entry.objective_id
+                        and previous.column_mapping == entry.column_mapping):
+                        self.get_verified_path(ctx, previous.dataset_id)
+                        dest.unlink()
+                        return previous
+                self._save_manifest([*entries, entry])
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
         return entry
 
     def list_entries(self, ctx: CallerContext) -> List[DataVaultEntry]:

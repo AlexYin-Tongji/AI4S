@@ -11,8 +11,8 @@ from rsi.kb.manager import KnowledgeBase
 from rsi.kb.models import (
     ACEOperation,
     ACEOperationType,
+    CalibratedChoice,
     CausalEdgeRecord,
-    OperationalDefinition,
     ResearchScope,
     VariableNode,
 )
@@ -20,6 +20,7 @@ from rsi.kb.t3_cold_pool import BANNED_TAG
 from rsi.llm.gateway import LLMGateway
 from rsi.m0.prompts import M0_STOP_REPORT_SYSTEM_PROMPT
 from rsi.m0.schemas import (
+    AmbiguitySlot,
     CalibrationPackage,
     Card1ScopeAndSlots,
     Card2T0Constraints,
@@ -41,8 +42,8 @@ class HAGController:
         self.llm = llm
         self.evolve_registry = evolve_registry
 
+    @staticmethod
     def build_calibration_package(
-        self,
         ctx: CallerContext,
         kb: KnowledgeBase,
         intent: IntentDecomposition,
@@ -138,8 +139,13 @@ class HAGController:
         kb: KnowledgeBase,
         patch: HumanRevisionPatch,
         slot_selections: Dict[str, str],
+        ambiguity_slots: List[AmbiguitySlot],
     ) -> Tuple[Dict[str, str], List[str]]:
         """Apply human calibration edits (slots, scope, T1 add/remove/merge, T3 ban, private data)."""
+        slots = {s.slot_id: s for s in ambiguity_slots}
+        unknown = set(patch.selected_slots) - slots.keys()
+        if unknown:
+            raise ValueError(f"校准项不属于当前研究：{', '.join(sorted(unknown))}")
         updated_slots = dict(slot_selections)
         updated_slots.update(patch.selected_slots)
 
@@ -148,37 +154,23 @@ class HAGController:
             population="unspecified", scenario="unspecified"
         )
         scope_updates = dict(patch.scope_overrides)
-        if "population_scope" in patch.selected_slots and "population" not in scope_updates:
-            scope_updates["population"] = patch.selected_slots["population_scope"]
-        if scope_updates:
-            kb.t0.set_scope(
-                ctx,
-                current_scope.model_copy(
-                    update={**scope_updates, "status": HardCoreStatus.DRAFT_PENDING_HUMAN}
-                ),
-            )
-
-        if "proportion_operationalization" in patch.selected_slots or "empirical_channel" in patch.selected_slots:
-            metric = updated_slots.get("proportion_operationalization", "RI_k")
-            channel = updated_slots.get("empirical_channel", "OFFLINE_DATA_QUERY")
-            existing_defs = kb.t0.list_definitions(ctx)
-            def_id = existing_defs[0].def_id if existing_defs else "opdef_primary"
-            formula = (
-                "|beta_k| * R_k / sum_j(|beta_j| * R_j)"
-                if "RI" in metric or "离散选择" in metric
-                else "theta_k ~ Dirichlet-Multinomial"
-            )
-            kb.t0.upsert_definition(
-                ctx,
-                OperationalDefinition(
-                    def_id=def_id,
-                    target_construct="核心占比口径（人类校准）",
-                    metric_name=metric,
-                    mathematical_formula=formula,
-                    empirical_channel=channel,
-                    status=HardCoreStatus.DRAFT_PENDING_HUMAN,
-                ),
-            )
+        scope_fields = {"population", "scenario", "region", "time_window", "exclusions"}
+        if set(scope_updates) - scope_fields:
+            raise ValueError("范围修订包含未知字段。")
+        choices = {
+            sid: CalibratedChoice(question=slots[sid].question, value=value, purpose=slots[sid].effective_purpose())
+            for sid, value in updated_slots.items() if sid in slots
+        }
+        for sid, value in patch.selected_slots.items():
+            field = slots[sid].effective_purpose()
+            if field in scope_fields:
+                scope_updates.setdefault(field, value)
+        if choices != current_scope.calibrated_choices or scope_updates:
+            checked = ResearchScope.model_validate({
+                **current_scope.model_dump(), **scope_updates, "calibrated_choices": choices,
+                "status": HardCoreStatus.DRAFT_PENDING_HUMAN,
+            })
+            kb.t0.set_scope(ctx, checked)
 
         # 2. T1 ACE operations: add, merge, remove, direction fixes
         t1_state = kb.t1.replay(ctx)
@@ -215,6 +207,26 @@ class HAGController:
                         reason="Link human-added variable to outcome with high initial uncertainty",
                     ),
                 )
+                # Also synchronize active proportion ParameterClusters when adding observable/controllable factor
+                if human_node.role in (VariableRole.OBSERVABLE, VariableRole.CONTROLLABLE):
+                    latest_t1 = kb.t1.replay(ctx)
+                    for cluster in latest_t1.active_clusters():
+                        if cluster.target_node_id == outcome_id and human_node.node_id not in cluster.factor_node_ids:
+                            updated_cluster = cluster.model_copy(
+                                update={
+                                    "factor_node_ids": [*cluster.factor_node_ids, human_node.node_id],
+                                    "alpha_lit": [*cluster.alpha_lit, 0.5],
+                                    "emp_counts": [*cluster.emp_counts, 0.0],
+                                }
+                            )
+                            kb.t1.apply_operation(
+                                ctx,
+                                ACEOperation(
+                                    op_type=ACEOperationType.UPSERT_PARAMETER_CLUSTER,
+                                    payload=updated_cluster.model_dump(mode="json"),
+                                    reason=f"Include human-added factor {human_node.node_id} in proportion cluster",
+                                ),
+                            )
 
         for merge in patch.merge_instructions:
             merged_node = VariableNode(

@@ -6,36 +6,24 @@ from rsi.evolve.registry import EvolveBlockRegistry
 from rsi.llm.gateway import LLMGateway
 from rsi.m0.prompts import M0_SCOPER_SYSTEM_PROMPT
 from rsi.m0.schemas import AmbiguitySlot, IntentDecomposition
-from rsi.types import CallerContext, ResearchParadigm
+from rsi.types import CallerContext
 
 
 def _ensure_required_ambiguity_slots(intent: IntentDecomposition) -> IntentDecomposition:
     """Deterministic anchor guardrail: ensure critical ambiguity slots are always surfaced."""
-    existing_ids = {s.slot_id for s in intent.ambiguity_slots}
     slots = list(intent.ambiguity_slots)
-
-    if "population_scope" not in existing_ids:
+    purposes = {s.effective_purpose() for s in slots}
+    if not slots:
         slots.append(
             AmbiguitySlot(
-                slot_id="population_scope",
-                question="研究对象人群与具体场景边界",
-                candidate_options=[
-                    "核心目标人群（细化地域与主要使用场景，默认建议）",
-                    "按关键群体分层对比（如高频/低频或营运/个人）",
-                    "全场景宽口径范围",
-                ],
-                default_for_draft="待人类确认具体人群与场景边界",
+                slot_id="study_scope",
+                question=f"在什么条件下研究“{intent.target_construct.subject}”？",
+                candidate_options=[intent.target_construct.subject],
+                default_for_draft=intent.target_construct.subject,
             )
         )
 
-    is_attribution = intent.research_paradigm in (
-        ResearchParadigm.OBSERVATIONAL_ATTRIBUTION,
-        ResearchParadigm.HYBRID_EMPIRICAL,
-    )
-    wants_proportion = any(
-        k in intent.query_raw.lower() for k in ("占比", "比例", "权重", "proportion", "share", "importance")
-    )
-    if (is_attribution or wants_proportion) and "proportion_operationalization" not in existing_ids:
+    if intent.estimates_proportions() and "proportion_metric" not in purposes:
         slots.append(
             AmbiguitySlot(
                 slot_id="proportion_operationalization",
@@ -45,19 +33,17 @@ def _ensure_required_ambiguity_slots(intent: IntentDecomposition) -> IntentDecom
                     "调研首要原因提及频次占比 p_k（Dirichlet-Multinomial 模型）",
                     "观测数据方差解释 / Shapley 归因占比",
                 ],
-                default_for_draft="离散选择模型效用相对重要性 RI_k",
+                default_for_draft="待确认占比定义",
             )
         )
 
-    if "empirical_channel" not in existing_ids:
+    if "empirical_channel" not in purposes:
         slots.append(
             AmbiguitySlot(
                 slot_id="empirical_channel",
                 question="后续 M3-M4 允许使用的实证获取通道",
                 candidate_options=[
-                    "用户提供自有调研/观测数据（离线计量检验）",
-                    "系统设计离散选择实验 (DCE) / 问卷由外部平台收集",
-                    "基于公开数据集与多源文献执行分层贝叶斯综合",
+                    "分析已有观测数据", "执行预注册仿真实验", "收集新的实验或调研数据",
                 ],
                 default_for_draft="待人类选择",
             )
@@ -78,7 +64,8 @@ class IntentScoper:
         system_prompt = block.content if block else M0_SCOPER_SYSTEM_PROMPT
         intent = await self.llm.privileged.complete_structured(
             system_prompt=system_prompt,
-            user_prompt=f"用户原始科研需求：\n{query_raw}",
+            user_prompt=(f"用户原始科研需求：\n{query_raw}\n请按本课题的研究对象与目标设置槽位，标明各槽位的 purpose。"
+                         "向研究者展示的问题和选项用自然语言表述，程序标识放在专属字段。"),
             schema_cls=IntentDecomposition,
             call_tag="m0_scoper",
         )

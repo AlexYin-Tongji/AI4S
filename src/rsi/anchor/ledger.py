@@ -145,6 +145,8 @@ class ImmutableEventLedger:
         payload_json = canonical_json(payload)
 
         with self._connect() as conn:
+            # Serialize competing appenders before reading the previous chain head.
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT event_hash FROM immutable_events ORDER BY seq DESC LIMIT 1"
             ).fetchone()

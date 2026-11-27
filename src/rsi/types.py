@@ -95,6 +95,14 @@ class EvidenceGrade(str, Enum):
     MEDIA_OPINION = "MEDIA_OPINION"
 
 
+class EvidenceScope(str, Enum):
+    """Explicit epistemic boundary separating literature priors, in-silico simulation, and real-world observations."""
+
+    LITERATURE_ONLY = "LITERATURE_ONLY"
+    IN_SILICO = "IN_SILICO"
+    EMPIRICAL = "EMPIRICAL"
+
+
 class VerificationStatus(str, Enum):
     VERIFIED = "VERIFIED"
     FORMAT_VALID_UNCHECKED = "FORMAT_VALID_UNCHECKED"

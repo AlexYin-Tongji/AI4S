@@ -11,6 +11,7 @@ from rsi.m2.pipeline import (
     DuplicateHypothesisError,
     M2HypothesisPipeline,
     MissingObjectiveError,
+    ReviewRequiredError,
     SandboxValidationError,
 )
 from rsi.m2.prior_sandbox import DEFAULT_SYNTHETIC_PROBE_DESIGN, PriorSyntaxSandbox, audit_model_ast
@@ -44,6 +45,7 @@ __all__ = [
     "PriorShiftDeduplicator",
     "PriorSyntaxSandbox",
     "PreregisteredHypothesisPackage",
+    "ReviewRequiredError",
     "SandboxCheckResult",
     "SandboxValidationError",
     "audit_model_ast",

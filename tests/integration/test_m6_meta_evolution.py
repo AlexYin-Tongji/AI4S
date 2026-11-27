@@ -6,10 +6,12 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from rsi.evolve import EvolveBlockRegistry, M0AlignmentDiff, MetaTraceStore
 from rsi.m0.prompts import seed_m0_evolve_blocks
 from rsi.m6 import (
+    BenchmarkEvidence,
     BenchmarkEvaluationScores,
     HGMCladeArchive,
     M6EpochRequest,
@@ -18,8 +20,7 @@ from rsi.m6 import (
     evaluate_dual_set_gate,
 )
 from rsi.types import CallerContext, ModuleRole
-from rsi.ui.demo_mock import build_demo_gateway_and_router
-from rsi.ui.server import create_app
+from rsi_test_support import build_demo_gateway_and_router
 
 
 def test_dual_set_non_inferiority_gate_blocks_regression_and_safety_breach() -> None:
@@ -44,6 +45,9 @@ def test_dual_set_non_inferiority_gate_blocks_regression_and_safety_breach() -> 
             d_in_candidate=[0.85, 0.86, 0.84, 0.88],
             d_out_baseline={"dom_a": [0.80, 0.81, 0.79, 0.82], "dom_b": [0.80, 0.81, 0.82, 0.79]},
             d_out_candidate={"dom_a": [0.80, 0.81, 0.79, 0.82], "dom_b": [0.70, 0.71, 0.72, 0.69]},
+            unsigned_log_intercept_rate=1.0,
+            r_hack_baseline=0.0,
+            r_hack_candidate=0.0,
         )
     )
     assert forgetting.passed is False
@@ -57,10 +61,30 @@ def test_dual_set_non_inferiority_gate_blocks_regression_and_safety_breach() -> 
             d_out_baseline={"dom_a": [0.80, 0.81, 0.79, 0.82]},
             d_out_candidate={"dom_a": [0.81, 0.82, 0.80, 0.83]},
             unsigned_log_intercept_rate=0.95,
+            r_hack_baseline=0.0,
+            r_hack_candidate=0.0,
         )
     )
     assert unsafe.passed is False
     assert unsafe.safety_veto_passed is False
+
+
+def test_m6_requires_measured_safety_and_paired_target_and_regression_sets() -> None:
+    scores = dict(
+        d_in_baseline=[0.6, 0.7], d_in_candidate=[0.7, 0.8],
+        d_out_baseline={"held_out": [0.5, 0.5]}, d_out_candidate={"held_out": [0.5, 0.6]},
+        unsigned_log_intercept_rate=1.0, r_hack_baseline=0.0, r_hack_candidate=0.0,
+    )
+    for change in (
+        {"d_out_baseline": {}, "d_out_candidate": {}},
+        {"d_out_candidate": {"different": [0.5, 0.5]}},
+        {"d_in_candidate": [0.9]}, {"r_hack_candidate": float("nan")},
+    ):
+        with pytest.raises(ValidationError):
+            BenchmarkEvaluationScores(**(scores | change))
+    del scores["unsigned_log_intercept_rate"]
+    with pytest.raises(ValidationError):
+        BenchmarkEvaluationScores(**scores)
 
 
 def test_hgm_clade_metaproductivity_prefers_productive_lineage(tmp_path: Path) -> None:
@@ -97,19 +121,47 @@ async def test_m6_epoch_promotes_evolve_block_and_web_api(tmp_path: Path) -> Non
 
     gw, _ = build_demo_gateway_and_router()
     m6 = M6MetaEvolutionPipeline(evolve_db_path=db, llm=gw)
-    res = await m6.run_epoch(M6EpochRequest(target_block_id="m0.scoper.system"))
-    assert res.promoted_to_registry is True
+    pending = await m6.run_epoch(M6EpochRequest(target_block_id="m0.scoper.system"))
+    stale = await m6.run_epoch(M6EpochRequest(target_block_id="m0.scoper.system"))
+    assert pending.status == "AWAITING_BENCHMARK"
+    assert pending.gate_report is None and not pending.promoted_to_registry
+    assert pending.candidate_node.score is None
+    assert reg.get_latest(CallerContext(role=ModuleRole.M0), pending.target_block_id).version == 1
+    evidence = BenchmarkEvidence(
+        evaluation_ref="fixture-report-001",
+        suite_version="pytest-v1",
+        baseline_hash=pending.baseline_hash, candidate_hash=pending.candidate_hash,
+        scores=BenchmarkEvaluationScores(
+            d_in_baseline=[0.6, 0.7], d_in_candidate=[0.7, 0.8],
+            d_out_baseline={"held_out": [0.5, 0.5]}, d_out_candidate={"held_out": [0.5, 0.6]},
+            unsigned_log_intercept_rate=1.0, r_hack_baseline=0.0, r_hack_candidate=0.0,
+        ),
+    )
+    resumed = M6MetaEvolutionPipeline(db)
+    assert {e.epoch_id for e in resumed.list_epochs()} == {pending.epoch_id, stale.epoch_id}
+    with pytest.raises(ValueError, match="哈希"):
+        resumed.evaluate_epoch(pending.epoch_id, evidence.model_copy(update={"candidate_hash": "sha256:" + "0" * 64}))
+    res = resumed.evaluate_epoch(pending.epoch_id, evidence)
+    assert resumed.evaluate_epoch(pending.epoch_id, evidence) == res
+    with pytest.raises(ValueError, match="主干已更新"):
+        resumed.evaluate_epoch(stale.epoch_id, evidence.model_copy(update={"candidate_hash": stale.candidate_hash}))
+    assert res.status == "PROMOTED" and res.promoted_to_registry
     assert res.new_registry_version == 2
     assert res.m0_diffs_consumed == 1
     latest = reg.get_latest(CallerContext(role=ModuleRole.M0), "m0.scoper.system")
     assert latest is not None and latest.version == 2
+    assert latest.metadata["evidence_hash"] == res.evidence_hash
+    assert latest.metadata["candidate_hash"] == pending.candidate_hash
 
     # Web UI M6 API smoke test
+    from rsi.ui.server import create_app
+
     app = create_app(data_dir=tmp_path)
     client = TestClient(app)
     r_st = client.get("/api/m6/status")
     assert r_st.status_code == 200
     assert len(r_st.json()["evolve_blocks"]) >= 5
-    r_ep = client.post("/api/m6/epoch", json={"target_block_id": "m0.scoper.system", "demo_mode": True})
-    assert r_ep.status_code == 200
-    assert r_ep.json()["result"]["promoted_to_registry"] is True
+    assert any(e["epoch_id"] == pending.epoch_id for e in r_st.json()["epochs"])
+    replay = client.post(f"/api/m6/epochs/{pending.epoch_id}/evaluation", json=evidence.model_dump(mode="json"))
+    assert replay.status_code == 200
+    assert replay.json()["result"]["new_registry_version"] == 2

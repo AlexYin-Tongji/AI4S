@@ -35,6 +35,10 @@ class TargetConstruct(BaseModel):
     subject: str
     outcome_variable: str
     inquiry_goals: List[str] = Field(default_factory=list)
+    estimates_factor_shares: Optional[bool] = Field(
+        default=None,
+        description="True only when the target quantity is a set of relative factor shares or relative importance values. A proportion used as an input is not a target share.",
+    )
 
 
 class AmbiguitySlot(BaseModel):
@@ -42,6 +46,18 @@ class AmbiguitySlot(BaseModel):
     question: str
     candidate_options: List[str]
     default_for_draft: str
+    purpose: Literal["population", "scenario", "region", "time_window", "empirical_channel", "proportion_metric", "other"] = "other"
+
+    def effective_purpose(self) -> str:
+        if self.purpose != "other":
+            return self.purpose
+        return {
+            "population_scope": "population", "population_boundary": "population",
+            "scenario_boundary": "scenario", "scenario_scope": "scenario",
+            "geographic_scope": "region", "time_window": "time_window",
+            "empirical_channel": "empirical_channel",
+            "proportion_operationalization": "proportion_metric",
+        }.get(self.slot_id, "other")
 
 
 class IntentDecomposition(BaseModel):
@@ -50,6 +66,15 @@ class IntentDecomposition(BaseModel):
     target_construct: TargetConstruct
     ambiguity_slots: List[AmbiguitySlot] = Field(default_factory=list)
     initial_keywords: List[str] = Field(default_factory=list)
+
+    def estimates_proportions(self) -> bool:
+        if self.target_construct.estimates_factor_shares is not None:
+            return self.target_construct.estimates_factor_shares
+        text = " ".join([self.query_raw, self.target_construct.outcome_variable]).lower()
+        return any(term in text for term in (
+            "占比", "贡献率", "相对重要性", "相对贡献", "提及比例", "proportion",
+            "relative importance", "relative contribution", "factor shares",
+        ))
 
 
 # ============================================================
@@ -65,7 +90,7 @@ class RawSearchHit(BaseModel):
     provider: str
     title: str
     authors: List[str] = Field(default_factory=list)
-    pub_year: int = 2025
+    pub_year: Optional[int] = None
     venue: str = ""
     doi: Optional[str] = None
     arxiv_id: Optional[str] = None
@@ -93,11 +118,13 @@ class QuarantinedEvidenceCard(BaseModel):
     venue: str = ""
     sample_size: int = 0
     grade: EvidenceGrade = EvidenceGrade.SURVEY_INDUSTRY_REPORT
+    is_topic_relevant: bool = True
     domain_match: float = Field(default=0.8, gt=0.0, le=1.0)
     abstract_summary: str = ""
     triples: List[QuarantinedTripleExtraction] = Field(default_factory=list)
     is_public_dataset: bool = False
     dataset_name: Optional[str] = None
+    dataset_url: Optional[str] = Field(default=None, description="URL for accessing the actual dataset, copied verbatim from the source. Leave null if only a publication is linked.")
     dataset_description: Optional[str] = None
     dataset_variables: List[str] = Field(default_factory=list)
 

@@ -3,334 +3,198 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Scientific RSI · 科研冷启动与四层知识库工作台</title>
+  <title>Scientific RSI · 科研工作台</title>
   <link rel="stylesheet" href="/static/styles.css" />
-  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span>🧬 Scientific RSI</span>
-      <span class="pill">V2.0 · 全栈 M0–M6 + T0–T3</span>
+  <div class="app-shell">
+    <aside class="sidebar hidden-mobile" id="sidebar" aria-label="研究导航">
+      <div class="sidebar-brand"><span class="brand-logo" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-name">Scientific <b>RSI</b></span>
+        <button type="button" class="mobile-only icon-btn mobile-close" id="btn-close-sidebar" aria-label="关闭导航">×</button>
+      </div>
+      <div class="sidebar-cta"><button class="btn btn-primary btn-block" id="btn-open-new-project">＋　新建研究</button></div>
+      <nav class="nav-list" id="main-nav" aria-label="工作区">
+        <button class="nav-item" data-view="discovery"><span class="nav-icon" aria-hidden="true">◫</span>研究记录</button>
+        <button class="nav-item" data-view="hag"><span class="nav-icon" aria-hidden="true">☷</span>研究校准</button>
+        <button class="nav-item" data-view="kb"><span class="nav-icon" aria-hidden="true">◇</span>知识库</button>
+        <button class="nav-item" data-view="system"><span class="nav-icon" aria-hidden="true">⚙</span>设置与元进化</button>
+      </nav>
+      <div class="sidebar-section-header"><span>研究项目</span><button class="icon-btn" id="btn-refresh-projects" aria-label="刷新项目列表" title="刷新项目列表">↻</button></div>
+      <div class="project-list" id="sidebar-project-list">正在读取项目…</div>
+    </aside>
+    <button class="nav-scrim" id="sidebar-scrim" hidden aria-label="关闭导航"></button>
+    <div class="main-column">
+      <header class="context-header">
+        <div class="context-left"><button class="icon-btn mobile-only" id="btn-toggle-sidebar" aria-label="展开导航">☰</button>
+          <span class="context-path">工作空间</span><span class="context-divider" aria-hidden="true">/</span><span id="header-view-label">新建研究</span>
+        </div>
+        <div class="context-actions">
+          <div class="anchor-seal" id="header-anchor-seal" hidden><span class="seal-dot"></span><span id="header-seal-text"></span></div>
+          <button class="btn btn-outline btn-sm" id="btn-toggle-drawer" hidden>知识库问答</button>
+        </div>
+      </header>
+      <main class="stage-scroll" id="stage-scroll">
+        <div class="page-intro"><p class="context-meta" id="header-project-meta"></p><h1 id="header-project-title">新建研究</h1></div>
+        <section class="view-panel active" id="view-welcome">
+          <form class="question-composer" id="welcome-form">
+            <label class="field-label" for="welcome-query-input">研究问题</label>
+            <textarea id="welcome-query-input" rows="4" required placeholder="例如，高速服务区的充电排队时间是否影响司机的充电选择？"></textarea>
+            <div class="workspace-picker">
+              <label for="welcome-workspace">研究目录 <span>可选</span></label>
+              <input id="welcome-workspace" type="text" spellcheck="false" autocomplete="off" placeholder="例如 D:\Research\TrafficWaves" aria-describedby="workspace-help">
+              <small id="workspace-help">可选已有科研目录，inputs/ 下的 CSV 将自动导入。留空时使用默认目录。</small>
+            </div>
+            <div class="composer-foot"><span>提交后将检索文献，建立研究草案供你校准。</span><button class="btn btn-primary" id="btn-welcome-start">开始研究　→</button></div>
+            <p id="welcome-error" class="form-error" role="alert" hidden></p>
+          </form>
+          <div class="welcome-steps"><div><small>M0</small><h3>校准问题</h3><p>核对研究边界、文献与可用数据。</p></div><div><small>M1 – M3</small><h3>挑选实验</h3><p>比较竞争假设与候选实验的预期信息增益。</p></div><div><small>M4 – M5</small><h3>审阅证据</h3><p>查看实测指标、判决与逐条解释。</p></div></div>
+        </section>
+
+        <!-- ==================== VIEW 1: KNOWLEDGE BASE STUDIO (PRIMARY) ==================== -->
+        <section class="view-panel" id="view-kb">
+          <!-- KPI & Tier Switcher Bar -->
+          <div class="kb-ribbon" id="kb-ribbon"></div>
+
+          <!-- Tier Sub-navigation -->
+          <div class="subtab-bar" id="kb-subtabs">
+            <button class="subtab-btn active" data-kbtab="t1">
+              <span class="dot-pill t1-bg"></span>T1 因果图谱与占比
+            </button>
+            <button class="subtab-btn" data-kbtab="t0">
+              <span class="dot-pill t0-bg"></span>T0 硬核与研究宪章
+            </button>
+            <button class="subtab-btn" data-kbtab="t2">
+              <span class="dot-pill t2-bg"></span>T2 分歧、假说与异常
+            </button>
+            <button class="subtab-btn" data-kbtab="t3">
+              <span class="dot-pill t3-bg"></span>T3 文献冷池与数据卷
+            </button>
+          </div>
+
+          <!-- KB Sub-view: T1 Interactive Graph + Proportions + Time Travel -->
+          <div class="kb-subpanel active" id="kb-panel-t1">
+            <div class="surface-card graph-studio-card">
+              <div class="card-header-row">
+                <div>
+                  <h2 class="card-title">变量与因果关系</h2>
+                  <p class="card-sub">选择变量或连线可查看证据，拖动变量可调整布局。</p>
+                </div>
+                <div class="graph-toolbar">
+                  <button class="btn btn-ghost btn-sm" id="btn-graph-zoom-out" title="缩小">－</button>
+                  <button class="btn btn-ghost btn-sm" id="btn-graph-reset" title="重置视图">重置</button>
+                  <button class="btn btn-ghost btn-sm" id="btn-graph-zoom-in" title="放大">＋</button>
+                </div>
+              </div>
+
+              <!-- Legend -->
+              <div class="graph-legend">
+                <span class="legend-item"><span class="swatch sw-outcome"></span>目标因变量</span>
+                <span class="legend-item"><span class="swatch sw-factor"></span>可观测/可控因子</span>
+                <span class="legend-item"><span class="swatch sw-mod"></span>潜在调节/混杂因子</span>
+                <span class="legend-sep">|</span>
+                <span class="legend-item"><span class="line-sw line-confirmed"></span>实证确证 (u&lt;0.25)</span>
+                <span class="legend-item"><span class="line-sw line-conflict"></span>高冲突分歧 (c≥0.30)</span>
+                <span class="legend-item"><span class="line-sw line-uncertain"></span>高无知待证 (u≥0.50)</span>
+              </div>
+
+              <!-- Interactive SVG Graph Canvas -->
+              <div class="svg-graph-viewport" id="t1-svg-viewport">
+                <svg id="t1-svg-canvas" width="100%" height="440"></svg>
+              </div>
+
+              <!-- Bitemporal ACE Event Timeline Scrubber -->
+              <div class="timeline-bar" id="t1-timeline-bar"></div>
+            </div>
+
+            <!-- Proportion / RI Chart + Edge Epistemic Table -->
+            <div class="split-2col">
+              <div class="surface-card" id="t1-proportions-card"></div>
+              <div class="surface-card" id="t1-edges-summary-card"></div>
+            </div>
+          </div>
+
+          <!-- KB Sub-view: T0 Hard Core -->
+          <div class="kb-subpanel" id="kb-panel-t0"></div>
+
+          <!-- KB Sub-view: T2 Hypotheses, Conflicts & Anomalies -->
+          <div class="kb-subpanel" id="kb-panel-t2"></div>
+
+          <!-- KB Sub-view: T3 Cold Literature Pool + HippoRAG-2 Search + Vault -->
+          <div class="kb-subpanel" id="kb-panel-t3"></div>
+        </section>
+
+        <!-- ==================== VIEW 2: M0 HAG CALIBRATION STUDIO ==================== -->
+        <section class="view-panel" id="view-hag">
+          <div id="hag-workspace"></div>
+        </section>
+
+        <!-- ==================== VIEW 3: M1-M5 EMPIRICAL DISCOVERY ==================== -->
+        <section class="view-panel" id="view-discovery">
+          <div id="discovery-workspace"></div>
+        </section>
+
+        <!-- ==================== VIEW 4: M6 META-EVOLUTION & MODEL SETTINGS ==================== -->
+        <section class="view-panel" id="view-system">
+          <div class="subtab-bar" id="sys-subtabs">
+            <button class="subtab-btn active" data-systab="models">模型与检索</button>
+            <button class="subtab-btn" data-systab="m6">外环元进化</button>
+          </div>
+          <div class="sys-subpanel active" id="sys-panel-models"></div>
+          <div class="sys-subpanel" id="sys-panel-m6"></div>
+        </section>
+      </main>
     </div>
-    <nav class="tabs">
-      <button class="tab-btn active" data-tab="settings">⚙️ 模型配置</button>
-      <button class="tab-btn" data-tab="m0">🚀 M0 冷启动</button>
-      <button class="tab-btn" data-tab="m1">🎯 M1 问题界定</button>
-      <button class="tab-btn" data-tab="m2">🧪 M2 竞争假设</button>
-      <button class="tab-btn" data-tab="loop">⚡ M3–M5 闭环</button>
-      <button class="tab-btn" data-tab="m6">🧬 M6 元进化</button>
-      <button class="tab-btn" data-tab="kb">🧠 知识库审计</button>
-    </nav>
-  </header>
 
-  <main class="container">
-    <!-- ==================== TAB 1: SETTINGS ==================== -->
-    <section id="tab-settings" class="panel-view active">
-      <div class="card">
-        <h2>🧭 本系统需要配置哪几个大模型？各自做什么？</h2>
-        <p class="section-sub">
-          参考 DeepSeek Harness（dsh）的「端点池 + 角色路由」设计：只需在下方端点池填一次 API Key，然后为 3 个科研角色指定对应模型即可。
-        </p>
-        <div id="role-descriptions-grid" class="grid-3"></div>
-        <div id="frozen-anchor-banner" class="anchor-banner"></div>
+    <!-- ==================== RIGHT INTERACTIVE DRAWER (KB COPILOT & INSPECTOR) ==================== -->
+    <aside class="right-drawer collapsed" id="right-drawer">
+      <div class="drawer-tabs">
+        <button class="drawer-tab active" data-dtab="copilot">知识库问答</button>
+        <button class="drawer-tab" data-dtab="inspector">证据详情</button>
+        <button class="icon-btn drawer-close" id="btn-close-drawer" title="收起面板">✕</button>
       </div>
 
-      <div class="card">
-        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-          <div>
-            <h2 style="margin-bottom: 2px;">1. 模型提供商端点池（Model Providers）</h2>
-            <div class="section-sub" style="margin: 0;">填写 Base URL 与 API Key，支持点击「拉取可用模型」自动获取模型列表（与 dsh 一致）。</div>
+      <!-- Copilot Chat Panel -->
+      <div class="drawer-body active" id="drawer-copilot">
+        <div class="copilot-messages" id="copilot-messages">
+          <div class="chat-msg chat-assistant">
+            <div class="chat-role">四层知识库科研助手</div>
+            <div class="chat-bubble">
+              你好！选中一个研究项目后，你可以直接向知识库提问。我会严格结合 <strong>T0 硬核边界、T1 因果与占比图谱、T2 文献分歧</strong> 以及 <strong>T3 HippoRAG-2 PPR 召回证据</strong> 给出带溯源引用的回答。
+            </div>
           </div>
-          <button class="btn btn-sm" id="btn-add-provider">+ 新增自定义端点</button>
         </div>
-        <div id="providers-list"></div>
+        <div class="copilot-quick-prompts" id="copilot-quick-prompts">
+          <button class="quick-q" data-q="目前影响因变量的核心因素占比分别是多少？是文献先验还是实证结果？">因素占比与证据级别？</button>
+          <button class="quick-q" data-q="文献之间目前最大的分歧在哪里？可能存在什么调节变量？">最大文献分歧是什么？</button>
+          <button class="quick-q" data-q="哪些因果边当前的无知度 u 最高，最值得优先做实证检验？">哪些边最需优先实证？</button>
+        </div>
+        <form class="copilot-input-box" id="copilot-form">
+          <input type="text" id="copilot-input" placeholder="向知识库提问（自动执行 HippoRAG-2 召回溯源）…" autocomplete="off" />
+          <button type="submit" class="btn btn-primary btn-sm" id="btn-copilot-send">发送</button>
+        </form>
       </div>
 
-      <div class="card">
-        <h2>2. 三类科研角色模型路由（Role Routing）</h2>
-        <p class="section-sub">将 P-LLM、Q-LLM、Search-LLM 分别绑定到端点池中的模型。Q-LLM 可直接复用 P-LLM 的同一个端点，系统在底层自动强制隔离权限。</p>
-
-        <div class="grid-3">
-          <!-- P-LLM -->
-          <div class="role-info-card">
-            <h4><span>🧠 P-LLM 主推理大脑</span><span class="badge badge-blue">必配</span></h4>
-            <div class="field">
-              <label>提供商端点 (Provider)</label>
-              <select id="pllm-provider"></select>
-            </div>
-            <div class="field">
-              <label>模型 ID (Model)</label>
-              <input type="text" id="pllm-model" list="pllm-models-dl" placeholder="例如 deepseek-chat" />
-              <datalist id="pllm-models-dl"></datalist>
-            </div>
-            <div class="row">
-              <div class="field grow">
-                <label>温度 (Temperature)</label>
-                <input type="number" id="pllm-temp" step="0.05" min="0" max="1.5" value="0.2" />
-              </div>
-              <div class="field" style="padding-top: 18px;">
-                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
-                  <input type="checkbox" id="pllm-thinking" /> 开启思考模式 (Thinking)
-                </label>
-              </div>
-            </div>
-            <button class="btn btn-sm" onclick="testRole('pllm')">⚡ 测试 P-LLM 连通性</button>
-            <div id="pllm-test-msg" class="status-msg"></div>
-          </div>
-
-          <!-- Q-LLM -->
-          <div class="role-info-card">
-            <h4><span>🛡️ Q-LLM CaMeL 隔离清洗工</span><span class="badge badge-green">必配 · 无工具权限</span></h4>
-            <div class="field">
-              <label>提供商端点 (Provider)</label>
-              <select id="qllm-provider"></select>
-            </div>
-            <div class="field">
-              <label>模型 ID (Model，推荐高速高性价比)</label>
-              <input type="text" id="qllm-model" list="qllm-models-dl" placeholder="例如 deepseek-chat" />
-              <datalist id="qllm-models-dl"></datalist>
-            </div>
-            <div class="field">
-              <label>温度（建议 0.0 保证 JSON 稳定）</label>
-              <input type="number" id="qllm-temp" step="0.05" min="0" max="1.0" value="0.0" />
-            </div>
-            <div class="row">
-              <button class="btn btn-sm" id="btn-copy-pllm-to-qllm">📋 复用 P-LLM 端点</button>
-              <button class="btn btn-sm" onclick="testRole('qllm')">⚡ 测试 Q-LLM</button>
-            </div>
-            <div id="qllm-test-msg" class="status-msg"></div>
-          </div>
-
-          <!-- Search-LLM -->
-          <div class="role-info-card">
-            <h4><span>🌐 Search-LLM 原生联网搜索</span><span class="badge badge-purple">可选增强</span></h4>
-            <div class="field">
-              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:#f1f5f9;">
-                <input type="checkbox" id="sllm-enabled" /> 启用大模型原生联网搜索通道
-              </label>
-            </div>
-            <div class="field">
-              <label>联网协议预设 (Preset)</label>
-              <select id="sllm-preset">
-                <option value="deepseek_tools">DeepSeek 官方原生搜索 (deepseek_web_search)</option>
-                <option value="dashscope_enable_search">阿里云 DashScope / 通义千问 (enable_search)</option>
-                <option value="openai_web_search">OpenAI 联网搜索 (web_search_options)</option>
-                <option value="custom">自定义 extra_body / tools JSON</option>
-              </select>
-            </div>
-            <div class="field">
-              <label>提供商端点 (Provider)</label>
-              <select id="sllm-provider"></select>
-            </div>
-            <div class="field">
-              <label>模型 ID (Model)</label>
-              <input type="text" id="sllm-model" list="sllm-models-dl" placeholder="例如 deepseek-chat" />
-              <datalist id="sllm-models-dl"></datalist>
-            </div>
-            <div class="field">
-              <label>自定义 extra_body JSON（仅 custom 或附加参数时填写）</label>
-              <input type="text" id="sllm-extra-body" class="mono" value="{}" />
-            </div>
+      <!-- Live Inspector Panel -->
+      <div class="drawer-body" id="drawer-inspector">
+        <div id="inspector-content" class="inspector-scroll">
+          <div class="inspector-empty">
+            <div class="inspector-empty-icon">◈</div>
+            <h4>点击知识库元素查看透视详情</h4>
+            <p>在 T1 因果图谱中点击任意<strong>节点</strong>或<strong>因果边</strong>，即可查看其主观逻辑 <code>(b, d, u)</code> 分解、rMAP 文献与实证博弈权重、冲突度及关联 T3 文献溯源。</p>
           </div>
         </div>
       </div>
+    </aside>
+  </div>
 
-      <div class="card">
-        <h2>3. 免费学术源与外部检索附加设置</h2>
-        <p class="section-sub">OpenAlex 与 arXiv 默认免 Key 开启，随时可用；以下为可选增强项。</p>
-        <div class="grid-3">
-          <div class="field">
-            <label>OpenAlex 礼貌池邮箱（可选，提高限速配额）</label>
-            <input type="text" id="ext-openalex-email" placeholder="researcher@example.edu" />
-          </div>
-          <div class="field">
-            <label>Tavily Web Search API Key（可选，留空保留已存）</label>
-            <input type="password" id="ext-tavily-key" placeholder="tvly-..." />
-            <div id="ext-tavily-masked" class="status-msg"></div>
-          </div>
-          <div class="field" style="padding-top: 22px;">
-            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:#f1f5f9;">
-              <input type="checkbox" id="ext-online-verify" /> 开启 CrossRef 在线 DOI 真实性核验
-            </label>
-          </div>
-        </div>
-        <div class="row" style="margin-top: 12px;">
-          <button class="btn btn-primary" id="btn-save-settings">💾 保存全部配置（立即生效）</button>
-          <span id="save-settings-status" class="status-msg"></span>
-        </div>
-      </div>
-    </section>
-
-    <!-- ==================== TAB 2: M0 WORKBENCH ==================== -->
-    <section id="tab-m0" class="panel-view">
-      <div class="card">
-        <h2>🚀 发起 M0 冷启动研究</h2>
-        <p class="section-sub">输入一句话开放科研需求，系统将自动完成：意图解构 → 三轮雪球检索与 Q-LLM 隔离清洗 → T0–T3 初稿灌装 → 交付 5 张决策卡由你校准拍板。</p>
-        <div class="row">
-          <div class="grow">
-            <input type="text" id="m0-query-input" value="我想研究影响新能源车主选择充电桩的原因有哪些，占比是多少。" placeholder="输入一句话科研需求..." />
-          </div>
-          <button class="btn btn-primary" id="btn-m0-start">🚀 启动 M0 冷启动</button>
-        </div>
-        <div class="row" style="margin-top: 10px; justify-content: space-between;">
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:#fde68a;margin:0;">
-            <input type="checkbox" id="m0-demo-mode" checked />
-            使用离线演示模式（充电桩内置语料，无需配置 API Key 即可完整体验 5 卡校准流程；配置好 Key 后取消勾选即走真实联网与大模型）
-          </label>
-          <div class="row">
-            <label style="margin:0;">切换历史项目：</label>
-            <select id="project-selector" style="width: 260px;"></select>
-            <button class="btn btn-sm" id="btn-refresh-projects">刷新</button>
-          </div>
-        </div>
-      </div>
-
-      <div id="m0-workspace"></div>
-    </section>
-
-    <!-- ==================== TAB 3: M1 PROBLEM FRAMING ==================== -->
-    <section id="tab-m1" class="panel-view">
-      <div class="card">
-        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-          <div>
-            <h2 style="margin-bottom: 2px;">🎯 M1 界定问题 · 局部子图认知张力激活</h2>
-            <div class="section-sub" style="margin: 0;">仅在 M0 冻结 T0 Charter 后解锁：确定性引擎计算 Priority(g) 锁定最高张力子图 → 按需稀疏唤醒 3–5 条 T3 证据 → P-LLM 合成经防幻觉校验的 InquiryObjective 交付 M2。</div>
-          </div>
-          <div class="row">
-            <select id="m1-project-selector" style="width: 260px;"></select>
-            <button class="btn btn-sm" id="btn-load-m1">刷新张力榜</button>
-          </div>
-        </div>
-        <div class="grid-3">
-          <div class="field">
-            <label>M1 入口场景 (Entry Reason)</label>
-            <select id="m1-entry-reason">
-              <option value="NORMAL_ADVANCE">NORMAL_ADVANCE（常规推进 / 首轮界定）</option>
-              <option value="ANOMALY_REENTRY">ANOMALY_REENTRY（模拟 M5 范式异常回退）</option>
-              <option value="FALSIFIED_REFRAME">FALSIFIED_REFRAME（模拟 M5 全假设证伪重构）</option>
-              <option value="CHANNEL_FALLBACK">CHANNEL_FALLBACK（模拟 M4 通道不可行回退）</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>排除不可行实证通道（逗号分隔，仅回退测试用）</label>
-            <input type="text" id="m1-infeasible-channels" class="mono" placeholder="例如 OFFLINE_DATA_QUERY" />
-          </div>
-          <div class="field">
-            <label>T3 稀疏唤醒硬上限 (3–5 条)</label>
-            <div class="row">
-              <input type="number" id="m1-top-k" min="3" max="5" value="4" style="width: 80px;" />
-              <button class="btn btn-primary grow" id="btn-run-m1">🎯 执行 M1 问题界定</button>
-            </div>
-          </div>
-        </div>
-      </div>
-      <div id="m1-workspace"></div>
-    </section>
-
-    <!-- ==================== TAB 4: M2 HYPOTHESIS & PREREGISTRATION ==================== -->
-    <section id="tab-m2" class="panel-view">
-      <div class="card">
-        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-          <div>
-            <h2 style="margin-bottom: 2px;">🧪 M2 提出竞争假设群与不可变 SHA-256 预注册</h2>
-            <div class="section-sub" style="margin: 0;">强制独立 H0 + ≥2 互斥机理 · 无网无数据 AST 沙盒先验自检 · 语义余弦/探针 JS 去重 · 匿名反方盲审 · 锁入不可变 T2 账本。</div>
-          </div>
-          <div class="row">
-            <select id="m2-project-selector" style="width: 240px;"></select>
-            <button class="btn btn-sm" id="btn-load-m2">刷新</button>
-          </div>
-        </div>
-        <div class="grid-3">
-          <div class="field">
-            <label>绑定 M1 InquiryObjective</label>
-            <select id="m2-objective-selector"></select>
-          </div>
-          <div class="field">
-            <label>去重阈值（τ_sim 余弦 / τ_pred JS bits）</label>
-            <div class="row">
-              <input type="number" id="m2-tau-sim" value="0.88" step="0.02" min="0.5" max="0.99" style="width:90px;" />
-              <input type="number" id="m2-tau-pred" value="0.05" step="0.01" min="0.0" max="0.5" style="width:90px;" />
-            </div>
-          </div>
-          <div class="field" style="padding-top: 20px;">
-            <button class="btn btn-primary" id="btn-run-m2" style="width:100%;">🧪 生成竞争假设并锁定 SHA-256 预注册</button>
-          </div>
-        </div>
-      </div>
-      <div id="m2-workspace"></div>
-    </section>
-
-    <!-- ==================== TAB 5: M3-M5 INNER LOOP ==================== -->
-    <section id="tab-loop" class="panel-view">
-      <div class="card">
-        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-          <div>
-            <h2 style="margin-bottom: 2px;">⚡ 内环实证发现闭环（M3 BOED 选优 → M4 隔离执行 → M5 盲审与五态判决）</h2>
-            <div class="section-sub" style="margin: 0;">自动按五态认知判决机（1 确证 / -1 证伪 / 0 继续 M3 / 2 范式异常回 M1 / 3 预算耗尽）推进，并经独立单主张盲审后以 ACE 原子操作更新 T1。</div>
-          </div>
-          <div class="row">
-            <select id="loop-project-selector" style="width: 240px;"></select>
-            <button class="btn btn-sm" id="btn-load-loop">刷新</button>
-          </div>
-        </div>
-        <div class="grid-3">
-          <div class="field">
-            <label>初始实证预算 (Budget)</label>
-            <input type="number" id="loop-budget" value="60" min="10" max="500" />
-          </div>
-          <div class="field">
-            <label>最大内环轮次 / 目标 RI 95% HDI 宽度</label>
-            <div class="row">
-              <input type="number" id="loop-max-iter" value="3" min="1" max="10" style="width:90px;" />
-              <input type="number" id="loop-target-width" value="0.12" step="0.02" min="0.02" max="0.5" style="width:100px;" />
-            </div>
-          </div>
-          <div class="field" style="padding-top: 20px;">
-            <button class="btn btn-green" id="btn-run-loop" style="width:100%;">⚡ 一键运行 M1→M5 内环闭环</button>
-          </div>
-        </div>
-      </div>
-      <div id="loop-workspace"></div>
-    </section>
-
-    <!-- ==================== TAB 6: M6 META EVOLUTION ==================== -->
-    <section id="tab-m6" class="panel-view">
-      <div class="card">
-        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-          <div>
-            <h2 style="margin-bottom: 2px;">🧬 M6 外环元进化引擎（HGM 支系元生产力 + 双集零退化门控）</h2>
-            <div class="section-sub" style="margin: 0;">仅在纪元边界演进 # EVOLVE-BLOCK 策略块，彻底隔离冻结外部锚点；必须同时通过 D_in 正向修复、D_out 零退化与 100% 安全拦截才允许晋升。</div>
-          </div>
-          <button class="btn btn-sm" id="btn-load-m6">刷新状态</button>
-        </div>
-        <div class="row">
-          <select id="m6-block-selector" style="width: 300px;"></select>
-          <button class="btn btn-primary" id="btn-run-m6">🧬 执行一轮 M6 纪元进化</button>
-        </div>
-      </div>
-      <div id="m6-workspace"></div>
-    </section>
-
-    <!-- ==================== TAB 7: KB INSPECTOR ==================== -->
-    <section id="tab-kb" class="panel-view">
-      <div class="card">
-        <div class="row" style="justify-content: space-between;">
-          <div>
-            <h2 style="margin-bottom: 2px;">🧠 四层知识库（T0–T3）与不可变账本审计</h2>
-            <div class="section-sub" style="margin:0;">支持验证 SHA-256 哈希链防篡改完整性、回放 T1 任意历史时刻快照，以及实测 T3 HippoRAG-2 PPR 稀疏召回。</div>
-          </div>
-          <div class="row">
-            <select id="kb-project-selector" style="width: 260px;"></select>
-            <button class="btn btn-sm btn-primary" id="btn-load-kb">加载知识库</button>
-          </div>
-        </div>
-      </div>
-      <div id="kb-workspace"></div>
-    </section>
-  </main>
-
-  <div id="toast" class="toast"></div>
+  <div class="toast" id="toast" role="status"></div>
+  <script src="/static/vendor/katex/katex.min.js"></script>
+  <script src="/static/formula.js"></script>
+  <script src="/static/research-labels.js"></script>
+  <script src="/static/campaign.js"></script>
+  <script src="/static/research-files.js"></script>
+  <script src="/static/journal.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

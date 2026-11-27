@@ -7,10 +7,12 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from rsi.anchor.camel_guard import CaMeLGuard
-from rsi.anchor.ledger import ImmutableEventLedger, canonical_hash
+from rsi.anchor.ledger import canonical_hash
 from rsi.config import RSISettings
 from rsi.kb.manager import KnowledgeBase
-from rsi.m3.pipeline import ProtocolStore
+from rsi.m1.stagnation import StagnationTracker
+from rsi.m2.prior_sandbox import read_preregistered_program
+from rsi.m3.pipeline import M3_STREAM, ProtocolStore, verify_preregistration
 from rsi.m3.schemas import SignedEmpiricalProtocol
 from rsi.m4.adapters import (
     CodeSimSandboxAdapter,
@@ -18,8 +20,9 @@ from rsi.m4.adapters import (
     OfflineDataQueryAdapter,
     SurveyDCEDispatchAdapter,
 )
-from rsi.m4.schemas import GuardCheckOutcome, M4RunRequest, SignedEmpiricalTelemetry
-from rsi.types import ActionKind, CallerContext, ModuleRole, ResourceKind
+from rsi.m4.schemas import M4RunRequest, SignedEmpiricalTelemetry
+from rsi.m4.computational import execute_computational_experiment
+from rsi.types import ActionKind, CallerContext, EvidenceScope, HypothesisRole, ModuleRole, ResourceKind
 
 M4_STREAM = "M4_TELEMETRY"
 
@@ -130,66 +133,47 @@ class M4IsolatedExecutionPipeline:
         protocol = self._resolve_protocol(run_req.protocol_id)
         hsets = self.kb.t2.list_hypothesis_sets(anchor_ctx)
         hset = next((h for h in hsets if h.hypothesis_set_id == protocol.hypothesis_set_id), None)
-        hypothesis_ids = [h.hid for h in hset.competing_hypotheses] if hset else ["H0", "H1", "H2"]
-
-        t1_state = self.kb.t1.replay(anchor_ctx)
-        node_names = {n.node_id: n.name for n in t1_state.active_nodes()}
-        factor_names: List[str] = []
-        for cl in t1_state.active_clusters():
-            factor_names = [node_names.get(fid, fid) for fid in cl.factor_node_ids]
-            break
-        if not factor_names:
-            factor_names = ["综合费用", "快充功率", "桩位空闲率", "设备完好率"]
-
-        # Resolve private dataset ID from vault if not specified
-        dataset_id = run_req.dataset_id
-        if dataset_id is None and protocol.selected_design.channel == "OFFLINE_DATA_QUERY":
-            entries = self.kb.vault.list_entries(m4_ctx)
-            if entries:
-                dataset_id = entries[-1].dataset_id
-        effective_req = run_req.model_copy(update={"dataset_id": dataset_id})
-
-        if effective_req.inject_infeasible:
-            raw_out: Dict[str, object] = {
-                "status": "PROTOCOL_INFEASIBLE",
-                "infeasible_reason": "Injected PROTOCOL_INFEASIBLE fault for fallback testing.",
-                "guard_checks": [
-                    GuardCheckOutcome(check_name="feasibility_gate", passed=False, detail="Injected fault")
-                ],
-            }
-        else:
-            adapter = self.adapters.get(protocol.selected_design.channel)
-            if adapter is None:
-                raw_out = {
-                    "status": "PROTOCOL_INFEASIBLE",
-                    "infeasible_reason": f"Unsupported channel: {protocol.selected_design.channel}",
-                    "guard_checks": [],
-                }
-            else:
-                raw_out = adapter.execute(
-                    m4_ctx=m4_ctx,
-                    protocol=protocol,
-                    hypothesis_ids=hypothesis_ids,
-                    factor_names=factor_names,
-                    vault=self.kb.vault,
-                    req=effective_req,
+        expected = canonical_hash(protocol.model_dump(mode="json", exclude={"protocol_hash", "created_at"}))
+        registered = any(ev.payload.get("protocol_hash") == expected and
+                         ev.payload.get("protocol_id") == protocol.protocol_id
+                         for ev in self.kb.ledger.list_events(stream=M3_STREAM))
+        if (expected != protocol.protocol_hash or not registered or hset is None or
+                protocol.preregistration_hash != hset.preregistration_hash):
+            raise MissingProtocolError("M3 协议签名、预注册或反方审查记录未通过。")
+        verify_preregistration(self.kb, hset)
+        design = protocol.selected_design
+        declared = (hset.dedup_summary.get("probe") or {}).get("response_mode", "categorical")
+        if design.execution_spec.get("response_mode", "categorical") != declared:
+            raise MissingProtocolError("M3 与 M2 对同一组候选声明了不同的预测样本空间。")
+        try:
+            programs = {h.hid: read_preregistered_program(self.kb.project_dir, h)
+                        for h in hset.competing_hypotheses}
+        except (ValueError, OSError) as exc:
+            raise MissingProtocolError(str(exc)) from exc
+        signed_dataset = design.execution_spec.get("dataset_id")
+        if run_req.dataset_id and run_req.dataset_id != signed_dataset:
+            raise MissingProtocolError("请求的数据集与 M3 签名方案不一致。")
+        effective_req = run_req.model_copy(update={"dataset_id": signed_dataset})
+        null_h = next((h for h in hset.competing_hypotheses if h.role == HypothesisRole.NULL_BASELINE), hset.competing_hypotheses[0])
+        parent_obj = next(
+            (o for o in StagnationTracker(self.kb.db_path).list_objectives() if o.objective_id == protocol.parent_objective_id),
+            None,
+        )
+        target_edges = list(parent_obj.minimal_sufficient_edge_ids) if parent_obj else []
+        if ({"computational_experiment", "python_experiment"} & design.execution_spec.keys()
+                and design.channel in {"CODE_SIM_SANDBOX", "OFFLINE_DATA_QUERY"}):
+            try:
+                raw_out = execute_computational_experiment(
+                    self.kb.project_dir, m4_ctx, protocol, programs, self.kb.vault, effective_req,
+                    null_hid=null_h.hid, target_edge_ids=target_edges,
                 )
+            except (ValueError, TypeError, ArithmeticError, OSError, KeyError) as exc:
+                raw_out = {"status":"PROTOCOL_INFEASIBLE", "evidence_scope": EvidenceScope.IN_SILICO, "infeasible_reason":str(exc),
+                           "guard_checks":[{"check_name":"computational_experiment", "passed":False, "detail":str(exc)}]}
+        else:
+            raw_out = self.adapters[design.channel].execute(m4_ctx, protocol, programs, self.kb.vault, effective_req)
 
-        # Build empirical edge updates for T1 edges connected to outcome
-        edge_updates: Dict[str, Dict[str, object]] = {}
-        if raw_out.get("status") == "EXECUTED":
-            n_ho = int(raw_out.get("n_holdout", 40))  # type: ignore[arg-type]
-            acc = float(raw_out.get("metrics", {}).get("holdout_accuracy", 0.7))  # type: ignore[union-attr]
-            eff_n = min(20, max(10, n_ho // 5))
-            eff_k = int(round(eff_n * min(0.95, max(0.55, acc))))
-            for e in t1_state.active_edges():
-                edge_updates[e.edge_id] = {
-                    "k": eff_k,
-                    "n": eff_n,
-                    "grade_weight": 1.0,
-                    "causal_r_delta": [float(eff_k), 0.0, 1.0, 1.0, float(eff_n - eff_k)],
-                }
-
+        default_scope = EvidenceScope.IN_SILICO if design.channel == "CODE_SIM_SANDBOX" else EvidenceScope.EMPIRICAL
         unsigned = SignedEmpiricalTelemetry(
             project_id=self.kb.project_id,
             protocol_id=protocol.protocol_id,
@@ -197,13 +181,14 @@ class M4IsolatedExecutionPipeline:
             hypothesis_set_id=protocol.hypothesis_set_id,
             preregistration_hash=protocol.preregistration_hash,
             channel=protocol.selected_design.channel,
+            evidence_scope=raw_out.get("evidence_scope", default_scope),
             status=raw_out["status"],  # type: ignore[arg-type]
             infeasible_reason=raw_out.get("infeasible_reason"),  # type: ignore[arg-type]
             dataset_id=raw_out.get("dataset_id"),  # type: ignore[arg-type]
             dataset_sha256=raw_out.get("dataset_sha256"),  # type: ignore[arg-type]
             n_train=int(raw_out.get("n_train", 0)),  # type: ignore[arg-type]
             n_holdout=int(raw_out.get("n_holdout", 0)),  # type: ignore[arg-type]
-            seeds_used=list(effective_req.seeds),
+            seeds_used=raw_out.get("seeds_used", []),
             guard_checks=raw_out.get("guard_checks", []),  # type: ignore[arg-type]
             cost_spent=protocol.selected_design.cost if raw_out["status"] == "EXECUTED" else 0.0,
             per_hypothesis_log_likelihoods=raw_out.get("per_hypothesis_log_likelihoods", {}),  # type: ignore[arg-type]
@@ -211,8 +196,10 @@ class M4IsolatedExecutionPipeline:
             has_structured_residual=bool(raw_out.get("has_structured_residual", False)),
             ri_estimates=raw_out.get("ri_estimates", []),  # type: ignore[arg-type]
             max_ri_hdi_width=raw_out.get("max_ri_hdi_width"),  # type: ignore[arg-type]
+            top3_rank_stability_prob=raw_out.get("top3_rank_stability_prob"),  # type: ignore[arg-type]
+            rank_stability_passed=bool(raw_out.get("rank_stability_passed", True)),
             effect_hdi=raw_out.get("effect_hdi"),  # type: ignore[arg-type]
-            empirical_edge_updates=edge_updates,
+            empirical_edge_updates=raw_out.get("empirical_edge_updates", {}),  # type: ignore[arg-type]
             empirical_proportion_counts=raw_out.get("empirical_proportion_counts", []),  # type: ignore[arg-type]
             metrics=raw_out.get("metrics", {}),  # type: ignore[arg-type]
         )

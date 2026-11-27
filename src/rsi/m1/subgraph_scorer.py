@@ -55,7 +55,6 @@ def _match_conflicts_for_nodes(
                 or nid in hay
                 or any(a and a in hay for a in aliases)
                 or any(m and m in hay for m in merged)
-                or ("电价" in hay and ("费用" in name or "cost" in nid or "price" in nid))
             ):
                 matched.append(conf)
                 break
@@ -239,6 +238,60 @@ class SubgraphTensionScorer:
                 )
             )
 
+        # 2b. Multi-Variable Mechanism Cluster for causal/simulation studies without a proportion cluster
+        if not t1.active_clusters():
+            for oid in sorted(outcome_ids):
+                incoming = [
+                    e for e in active_edges
+                    if e.target_id == oid and e.source_id in active_nodes and e.source_id != oid
+                ]
+                if len(incoming) >= 3:
+                    incoming_sorted = sorted(
+                        incoming,
+                        key=lambda e: (e.opinion_u, e.conflict_score, e.edge_id),
+                        reverse=True,
+                    )[:4]
+                    sg_id = f"sg_mech_cluster_{oid}"
+                    if sg_id in seen_ids:
+                        continue
+                    seen_ids.add(sg_id)
+                    node_ids = sorted(
+                        {oid, *(e.source_id for e in incoming_sorted), *moderator_ids[:2]}
+                        & set(active_nodes.keys())
+                    )
+                    rel_nodes = [active_nodes[nid] for nid in node_ids]
+                    matched_confs = _match_conflicts_for_nodes(rel_nodes, open_conflicts)
+                    tension = self._score_candidate(
+                        subgraph_id=sg_id,
+                        is_reachable=True,
+                        edges=incoming_sorted,
+                        matched_conflicts=matched_confs,
+                        has_anomaly=has_global_anomaly and not open_anomalies,
+                        tracker=tracker,
+                    )
+                    mod_clues = sorted(
+                        {
+                            *[m.name for m in moderators],
+                            *(mod for c in matched_confs for mod in c.suspected_moderators),
+                        }
+                    )
+                    candidates.append(
+                        CandidateSubgraph(
+                            subgraph_id=sg_id,
+                            title=f"核心机制子图：{active_nodes[oid].name}（{len(incoming_sorted)} 项关键因子联合分析）",
+                            kind="MECHANISM_CLUSTER",
+                            node_ids=node_ids,
+                            edge_ids=[e.edge_id for e in incoming_sorted],
+                            related_conflict_ids=[c.conflict_id for c in matched_confs],
+                            related_anomaly_ids=[a.anomaly_id for a in open_anomalies],
+                            suspected_moderators=mod_clues,
+                            trigger_mode=_infer_trigger_mode(
+                                tension.mean_u, tension.mean_conflict, tension.has_anomaly, bool(matched_confs)
+                            ),
+                            tension=tension,
+                        )
+                    )
+
         # 3. Track A: Local 1-hop Causal / Conflict-Moderator Subgraphs per active edge
         for edge in active_edges:
             if edge.source_id not in active_nodes or edge.target_id not in active_nodes:
@@ -319,7 +372,7 @@ class SubgraphTensionScorer:
             key=lambda c: (
                 c.tension.priority_score,
                 1 if c.tension.has_anomaly else 0,
-                1 if c.kind in ("ANOMALY_SUBGRAPH", "PARAMETER_CLUSTER") else 0,
+                1 if c.kind in ("ANOMALY_SUBGRAPH", "PARAMETER_CLUSTER", "MECHANISM_CLUSTER") else 0,
                 c.tension.mean_conflict,
                 c.tension.mean_u,
                 c.subgraph_id,

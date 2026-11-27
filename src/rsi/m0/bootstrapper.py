@@ -27,8 +27,8 @@ from rsi.types import (
     CallerContext,
     HardCoreStatus,
     PAGEndpoint,
-    ResearchParadigm,
     VariableRole,
+    VerificationStatus,
 )
 
 
@@ -122,6 +122,7 @@ class KBBootstrapper:
         intent: IntentDecomposition,
     ) -> BootstrapPlan:
         sources = kb.t3.list_sources(ctx, include_banned=False)
+        usable_sources = {s.source_id for s in sources if s.verification_status != VerificationStatus.FAILED}
         evidence_brief = "\n".join(
             f"- [{s.source_id}] ({s.pub_year}, GRADE={s.grade.value}, ESS={s.ess_single:.2f}) "
             f"{s.title}: {s.abstract_summary[:180]} | triples="
@@ -143,6 +144,8 @@ class KBBootstrapper:
                 f"研究需求：{intent.query_raw}\n"
                 f"范式：{intent.research_paradigm.value}\n"
                 f"目标因变量：{intent.target_construct.outcome_variable}\n"
+                "节点、指标和研究约束的名称与描述供研究者阅读，用自然语言命名；程序标识只放在对应的 ID 字段。\n"
+                f"本研究是否估计因素占比：{intent.estimates_proportions()}。请按目标量定义约束与公式。\n"
                 f"T3 清洗后文献摘要：\n{evidence_brief or '（暂无外部文献）'}"
             ),
             schema_cls=BootstrapPlan,
@@ -150,13 +153,12 @@ class KBBootstrapper:
         )
 
         # ---- 1. Populate T0 Drafts (strictly DRAFT_PENDING_HUMAN) ----
-        kb.t0.set_scope(ctx, plan.scope.model_copy(update={"status": HardCoreStatus.DRAFT_PENDING_HUMAN}))
+        kb.t0.set_scope(ctx, plan.scope.model_copy(update={
+            "status": HardCoreStatus.DRAFT_PENDING_HUMAN, "calibrated_choices": {},
+        }))
         axioms = list(plan.axioms)
-        # Ensure simplex axiom exists for attribution/proportion paradigms
-        if intent.research_paradigm in (
-            ResearchParadigm.OBSERVATIONAL_ATTRIBUTION,
-            ResearchParadigm.HYBRID_EMPIRICAL,
-        ) and not any("sum" in a.expression.lower() or "1" in a.expression for a in axioms):
+        estimates_proportions = intent.estimates_proportions()
+        if estimates_proportions and not any("sum" in a.expression.lower() or "单纯形" in a.name for a in axioms):
             axioms.append(
                 HardCoreAxiom(
                     name="占比单纯形守恒约束",
@@ -220,12 +222,8 @@ class KBBootstrapper:
                 else PAGEndpoint.PARTIAL_UV
             )
             # Compute capped literature ESS for this edge
-            raw_ess = (
-                kb.t3.compute_capped_ess(ctx, f.supporting_source_ids)
-                if f.supporting_source_ids
-                else 1.0
-            )
-            init_ess = min(ess_init_cap, max(0.4, raw_ess))
+            source_ids = list(dict.fromkeys(sid for sid in f.supporting_source_ids if sid in usable_sources))
+            init_ess = min(ess_init_cap, kb.t3.compute_capped_ess(ctx, source_ids))
             r_lit = init_ess * f.prior_support_ratio
             s_lit = init_ess * (1.0 - f.prior_support_ratio)
             edge = CausalEdgeRecord(
@@ -237,8 +235,10 @@ class KBBootstrapper:
                 beta_lit=round(1.0 + s_lit, 4),
                 w_vague=self.default_w_vague,
                 pag_endpoint=endpoint,
-                opinion_u=max(self.m0_u_min, 2.0 / (2.0 + init_ess)),
-                supporting_source_ids=f.supporting_source_ids,
+                opinion_b=r_lit / (2.0 + init_ess),
+                opinion_d=s_lit / (2.0 + init_ess),
+                opinion_u=2.0 / (2.0 + init_ess),
+                supporting_source_ids=source_ids,
             )
             kb.t1.apply_operation(
                 ctx,
@@ -256,10 +256,14 @@ class KBBootstrapper:
                 proportion_alphas.append(max(0.25, guess * 4.0))
 
         # Register proportion parameter cluster when applicable
-        if len(proportion_factors) >= 2 and intent.research_paradigm in (
-            ResearchParadigm.OBSERVATIONAL_ATTRIBUTION,
-            ResearchParadigm.HYBRID_EMPIRICAL,
-        ):
+        if len(proportion_factors) >= 2 and estimates_proportions:
+            # Enforce total Dirichlet literature concentration <= ess_max_total (Section 1.2)
+            ess_cap_total = kb.t3.ess_max_total
+            alpha_sum = sum(proportion_alphas)
+            if alpha_sum > ess_cap_total and alpha_sum > 0:
+                scale = ess_cap_total / alpha_sum
+                proportion_alphas = [max(0.15, a * scale) for a in proportion_alphas]
+
             op_name = (
                 plan.operational_definitions[0].metric_name
                 if plan.operational_definitions

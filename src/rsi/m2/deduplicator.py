@@ -6,9 +6,10 @@ import math
 from collections import Counter
 from typing import Dict, List, Optional, Sequence
 
-from rsi.kb.models import CompetingHypothesis, HypothesisSet
+from rsi.kb.models import HypothesisSet
+from rsi.anchor.probe_response import joint_probe_distribution
 from rsi.kb.t3_cold_pool import _cosine_counter, _tokenize_bilingual
-from rsi.m2.schemas import CandidateDedupCheck, DedupReport, HypothesisDraftItem
+from rsi.m2.schemas import CandidateDedupCheck, DedupReport, HypothesisDraftItem, PriorProbeDesign
 from rsi.types import HypothesisRole
 
 
@@ -54,14 +55,20 @@ class PriorShiftDeduplicator:
         candidates: List[HypothesisDraftItem],
         probe_dists: Dict[str, List[float]],
         historical_sets: List[HypothesisSet],
+        probe: Optional[PriorProbeDesign] = None,
     ) -> DedupReport:
         # Flatten historical competing mechanism hypotheses (skip NULL_BASELINE)
-        hist_mechs: List[CompetingHypothesis] = [
-            h
-            for hs in historical_sets
-            for h in hs.competing_hypotheses
-            if h.role == HypothesisRole.COMPETING_MECHANISM
-        ]
+        hist_mechs = []
+        for hs in historical_sets:
+            saved = hs.dedup_summary.get("probe")
+            same_probe = (probe is None or bool(saved) and PriorProbeDesign.model_validate(saved) == probe)
+            hist_mechs.extend((h, same_probe) for h in hs.competing_hypotheses
+                              if h.role == HypothesisRole.COMPETING_MECHANISM)
+        mode = probe.response_mode if probe else "categorical"
+
+        def distance(left, right):
+            return jensen_shannon_divergence_bits(joint_probe_distribution(left,mode),
+                                                  joint_probe_distribution(right,mode))
 
         checks: List[CandidateDedupCheck] = []
         warnings: List[str] = []
@@ -103,7 +110,8 @@ class PriorShiftDeduplicator:
             closest_hid: Optional[str] = None
             min_js: Optional[float] = None
 
-            for hist in hist_mechs:
+            matches = []
+            for hist, same_probe in hist_mechs:
                 hist_text = _hypothesis_text(
                     hist.summary,
                     hist.auxiliary_assumptions,
@@ -114,27 +122,29 @@ class PriorShiftDeduplicator:
                     max_cos = cos_val
                     closest_hid = hist.hid
 
-                if cand_dist and hist.probe_predictive_dist and len(cand_dist) == len(hist.probe_predictive_dist):
-                    js_val = jensen_shannon_divergence_bits(cand_dist, hist.probe_predictive_dist)
+                js_val = None
+                if same_probe and cand_dist and hist.probe_predictive_dist and len(cand_dist) == len(hist.probe_predictive_dist):
+                    js_val = distance(cand_dist, hist.probe_predictive_dist)
                     min_js = js_val if min_js is None else min(min_js, js_val)
+                if cos_val >= self.tau_sim and (js_val is None or js_val <= self.tau_pred):
+                    matches.append(hist.hid)
 
             semantically_novel = max_cos < self.tau_sim
-            predictively_novel = (min_js is not None) and (min_js > self.tau_pred)
-            passed = semantically_novel or predictively_novel
+            passed = not matches
 
             if not passed:
                 all_passed = False
                 reason = (
                     f"DUPLICATE_REJECTED: max_cos={max_cos:.3f} (>= {self.tau_sim}) "
                     f"AND min_js={min_js if min_js is not None else 0.0:.4f} (<= {self.tau_pred}) "
-                    f"vs historical '{closest_hid}'"
+                    f"vs historical {', '.join(matches)} (only identical probes are comparable)"
                 )
             elif semantically_novel:
                 reason = f"Passed: semantically novel (max_cos={max_cos:.3f} < {self.tau_sim})"
             else:
                 reason = (
-                    f"Passed: predictively distinct under probe (min_js={min_js:.4f} > {self.tau_pred} "
-                    f"despite max_cos={max_cos:.3f})"
+                    "Passed: each semantically similar historical mechanism is predictively distinct "
+                    "under the same probe"
                 )
 
             checks.append(
@@ -160,7 +170,7 @@ class PriorShiftDeduplicator:
                 else:
                     pi = probe_dists.get(hi, [])
                     pj = probe_dists.get(hj, [])
-                    js = jensen_shannon_divergence_bits(pi, pj) if pi and pj else 0.0
+                    js = distance(pi,pj) if pi and pj else 0.0
                     matrix[hi][hj] = round(js, 4)
                     if hi < hj and js < 0.005:
                         warnings.append(
@@ -168,6 +178,7 @@ class PriorShiftDeduplicator:
                         )
 
         return DedupReport(
+            probe=probe,
             all_passed=all_passed,
             tau_sim=self.tau_sim,
             tau_pred=self.tau_pred,

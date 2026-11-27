@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from typing import Optional
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from pydantic import BaseModel
@@ -75,21 +77,32 @@ class CitationVerifier:
     async def verify(
         self,
         title: str,
-        pub_year: int,
+        pub_year: Optional[int],
         doi: Optional[str] = None,
         arxiv_id: Optional[str] = None,
         url: Optional[str] = None,
         current_year: Optional[int] = None,
+        authors: Optional[list[str]] = None,
+        retrieved_from: Optional[str] = None,
     ) -> CitationVerificationResult:
         now_year = current_year or datetime.now(timezone.utc).year
         if not title or len(title.strip()) < 4:
             return CitationVerificationResult(status=VerificationStatus.FAILED, reason="Title too short or empty")
-        if pub_year < 1900 or pub_year > now_year + 1:
+        if pub_year is not None and not (1900 <= pub_year <= now_year + 1):
             return CitationVerificationResult(
                 status=VerificationStatus.FAILED,
                 reason=f"Publication year {pub_year} out of valid range [1900, {now_year + 1}]",
             )
 
+        link = urlsplit(url or "")
+        if link.hostname in {"doi.org", "dx.doi.org"} and not doi:
+            doi = unquote(link.path.lstrip("/"))
+        if link.hostname in {"zenodo.org", "www.zenodo.org"} and not doi:
+            record = re.fullmatch(r"/records?/(\d+)/?", link.path)
+            if record:
+                doi = f"10.5281/zenodo.{record.group(1)}"
+        if link.hostname == "arxiv.org" and link.path.startswith("/abs/") and not arxiv_id:
+            arxiv_id = link.path[5:].rstrip("/")
         canonical_doi: Optional[str] = None
         if doi:
             ok, msg = self.validate_doi(doi)
@@ -118,45 +131,72 @@ class CitationVerifier:
                 canonical_arxiv_id=canonical_arxiv,
             )
 
-        # Online CrossRef check when DOI is provided
-        if canonical_doi:
-            try:
-                async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                    resp = await client.get(f"https://api.crossref.org/works/{canonical_doi}")
-                    if resp.status_code == 200:
-                        msg_obj = resp.json().get("message", {})
-                        titles = msg_obj.get("title", [])
-                        matched_title = titles[0] if titles else ""
-                        sim = _title_similarity(title, matched_title)
-                        if sim >= 0.65:
-                            return CitationVerificationResult(
-                                status=VerificationStatus.VERIFIED,
-                                reason=f"Verified via CrossRef (title_sim={sim:.2f})",
-                                canonical_doi=canonical_doi,
-                                canonical_arxiv_id=canonical_arxiv,
-                                matched_title=matched_title,
-                                matched_year=pub_year,
-                            )
-                        return CitationVerificationResult(
-                            status=VerificationStatus.FAILED,
-                            reason=f"CrossRef title mismatch (sim={sim:.2f}): '{matched_title}'",
-                            canonical_doi=canonical_doi,
-                        )
-                    return CitationVerificationResult(
-                        status=VerificationStatus.FAILED,
-                        reason=f"CrossRef DOI lookup failed with HTTP {resp.status_code}",
-                    )
-            except httpx.HTTPError as exc:
-                return CitationVerificationResult(
-                    status=VerificationStatus.FORMAT_VALID_UNCHECKED,
-                    reason=f"CrossRef unreachable ({exc}); format valid",
-                    canonical_doi=canonical_doi,
-                    canonical_arxiv_id=canonical_arxiv,
-                )
+        ids = {"canonical_doi": canonical_doi, "canonical_arxiv_id": canonical_arxiv}
+        # These adapters return original metadata directly from the official catalogs, before Q-LLM.
+        from_catalog = (retrieved_from == "openalex" and link.hostname == "openalex.org"
+                and re.fullmatch(r"/W\d+", link.path)) or (
+            retrieved_from == "arxiv" and link.hostname == "arxiv.org" and canonical_arxiv
+            and link.path == f"/abs/{canonical_arxiv}"
+        )
+        if pub_year is not None and from_catalog:
+            return CitationVerificationResult(status=VerificationStatus.VERIFIED,
+                reason=f"Metadata retrieved directly from {retrieved_from}", matched_title=title,
+                matched_year=pub_year, **ids)
+        if not canonical_doi and not canonical_arxiv:
+            return CitationVerificationResult(status=VerificationStatus.FORMAT_VALID_UNCHECKED,
+                reason="缺少可独立核验的目录记录、DOI 或 arXiv ID", **ids)
 
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                if canonical_doi:
+                    encoded = quote(canonical_doi, safe="/")
+                    resp = await client.get(f"https://api.crossref.org/works/{encoded}")
+                    if resp.status_code == 404:
+                        authority = "DataCite"
+                        resp = await client.get(f"https://api.datacite.org/dois/{encoded}")
+                        resp.raise_for_status()
+                        meta = resp.json()["data"]["attributes"]
+                        titles = [item["title"] for item in meta["titles"]]
+                        years = [int(meta["publicationYear"])]
+                        names = [a.get("familyName") or a.get("name", "") for a in meta.get("creators", [])]
+                    else:
+                        authority = "Crossref"
+                        resp.raise_for_status()
+                        meta = resp.json()["message"]
+                        titles = meta["title"]
+                        years = [int(meta[key]["date-parts"][0][0]) for key in
+                                 ("published", "published-print", "published-online", "issued")
+                                 if meta.get(key, {}).get("date-parts")]
+                        names = [a.get("family") or a.get("name", "") for a in meta.get("author", [])]
+                else:
+                    authority = "arXiv"
+                    resp = await client.get("https://export.arxiv.org/api/query", params={"id_list": canonical_arxiv})
+                    resp.raise_for_status()
+                    ns = {"a": "http://www.w3.org/2005/Atom"}
+                    entry = ET.fromstring(resp.content).find("a:entry", ns)
+                    if entry is None:
+                        raise ValueError("arXiv ID not found")
+                    returned_id = (entry.findtext("a:id", "", ns)).partition("/abs/")[2]
+                    if re.sub(r"v\d+$", "", returned_id) != re.sub(r"v\d+$", "", canonical_arxiv):
+                        raise ValueError("arXiv ID mismatch")
+                    titles = [entry.findtext("a:title", "", ns)]
+                    years = [int(entry.findtext("a:published", "", ns)[:4])]
+                    names = [a.text or "" for a in entry.findall("a:author/a:name", ns)]
+        except (httpx.HTTPError, ValueError, IndexError, KeyError, TypeError, ET.ParseError) as exc:
+            return CitationVerificationResult(status=VerificationStatus.FORMAT_VALID_UNCHECKED,
+                reason=f"无法取得权威元数据（{type(exc).__name__}）", **ids)
+
+        matched = max(titles, key=lambda item: _title_similarity(title, item), default="")
+        similarity = _title_similarity(title, matched)
+        authors_match = not authors or any(
+            set(re.findall(r"\w+", name.casefold())) & set(re.findall(r"\w+", supplied.casefold()))
+            for name in names for supplied in authors
+        )
+        year = pub_year if pub_year in years else next(iter(years), None)
+        valid = (similarity >= 0.80 and year is not None and 1900 <= year <= now_year + 1
+                 and (pub_year is None or pub_year in years) and authors_match)
         return CitationVerificationResult(
-            status=VerificationStatus.FORMAT_VALID_UNCHECKED,
-            reason="Passed deterministic format checks (no DOI for CrossRef lookup)",
-            canonical_doi=canonical_doi,
-            canonical_arxiv_id=canonical_arxiv,
+            status=VerificationStatus.VERIFIED if valid else VerificationStatus.FAILED,
+            reason=f"{authority} 标题匹配度 {similarity:.2f}，年份 {years}，作者匹配 {authors_match}",
+            matched_title=matched, matched_year=year, **ids,
         )

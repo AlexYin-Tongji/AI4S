@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -126,15 +127,22 @@ class EvolveBlockRegistry:
         module: str,
         new_content: str,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        connection: Optional[sqlite3.Connection] = None,
+        expected_version: Optional[int] = None,
     ) -> EvolveBlockRecord:
         """Write a new version of an # EVOLVE-BLOCK (strictly restricted to ModuleRole.M6)."""
         CaMeLGuard.assert_allowed(ctx, ResourceKind.EVOLVE_BLOCK, ActionKind.WRITE_EVOLVE)
-        with self._connect() as conn:
+        with (nullcontext(connection) if connection is not None else self._connect()) as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT MAX(version) AS max_v FROM evolve_blocks WHERE block_id = ?",
                 (block_id,),
             ).fetchone()
             next_v = int(row["max_v"] or 0) + 1
+            if expected_version is not None and next_v != expected_version + 1:
+                raise ValueError("当前主干已更新，请以最新主干重新评测候选。")
             now = datetime.now(timezone.utc).isoformat()
             chash = canonical_hash({"block_id": block_id, "version": next_v, "content": new_content})
             meta = metadata or {}

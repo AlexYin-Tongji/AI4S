@@ -9,6 +9,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from rsi.m3.schemas import EmpiricalChannelType
+from rsi.types import EvidenceScope
 
 
 def _utc_now() -> str:
@@ -39,6 +40,7 @@ class SignedEmpiricalTelemetry(BaseModel):
     hypothesis_set_id: str
     preregistration_hash: str
     channel: EmpiricalChannelType
+    evidence_scope: EvidenceScope = EvidenceScope.EMPIRICAL
     status: Literal["EXECUTED", "PROTOCOL_INFEASIBLE"]
     infeasible_reason: Optional[str] = None
     dataset_id: Optional[str] = None
@@ -54,6 +56,8 @@ class SignedEmpiricalTelemetry(BaseModel):
     has_structured_residual: bool = False
     ri_estimates: List[RIEstimateItem] = Field(default_factory=list)
     max_ri_hdi_width: Optional[float] = None
+    top3_rank_stability_prob: Optional[float] = None
+    rank_stability_passed: bool = True
     effect_hdi: Optional[Tuple[float, float]] = None
     empirical_edge_updates: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     empirical_proportion_counts: List[float] = Field(default_factory=list)
@@ -65,8 +69,4 @@ class SignedEmpiricalTelemetry(BaseModel):
 class M4RunRequest(BaseModel):
     protocol_id: Optional[str] = None
     dataset_id: Optional[str] = None
-    seeds: List[int] = Field(default_factory=lambda: [42, 43, 44])
-    simulate_if_no_dataset: bool = True
-    synthetic_true_betas: Optional[List[float]] = None
-    inject_paradigm_anomaly: bool = False
-    inject_infeasible: bool = False
+    seeds: List[int] = Field(default_factory=lambda: [42, 43, 44, 45, 46], min_length=1, max_length=16)

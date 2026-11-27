@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import math
-from abc import ABC, abstractmethod
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from itertools import combinations
+from typing import Any, Dict, List, Optional, Protocol
 
 import numpy as np
 from scipy.optimize import minimize
 from scipy.stats import chi2
 
 from rsi.anchor.data_vault import ReadOnlyDataVault
-from rsi.anchor.math_engine import compute_relative_importance_hdi
+from rsi.anchor.probe_response import joint_probe_distribution
+from rsi.anchor.math_engine import compute_relative_importance_hdi, compute_ri_ranking_stability
+from rsi.m2.prior_sandbox import PriorSyntaxSandbox
+from rsi.m2.deduplicator import jensen_shannon_divergence_bits
 from rsi.m3.schemas import SignedEmpiricalProtocol
 from rsi.m4.schemas import GuardCheckOutcome, M4RunRequest, RIEstimateItem
 from rsi.types import CallerContext
@@ -51,7 +54,9 @@ def _fit_mnl_laplace_posterior(
         g = np.einsum("nj,njk->k", probs, X_train) + reg_lambda * beta
         return g
 
-    res = minimize(neg_log_post, np.zeros(K), jac=grad, method="BFGS")
+    res = minimize(neg_log_post, np.zeros(K), jac=grad, method="L-BFGS-B")
+    if not res.success or not np.isfinite(res.fun) or not np.isfinite(res.x).all():
+        raise ValueError(f"选择模型拟合未收敛：{res.message}")
     beta_hat = res.x
 
     # Exact Fisher / Hessian at MAP for Laplace covariance
@@ -68,7 +73,7 @@ def _fit_mnl_laplace_posterior(
 
     # Draw posterior particles for deterministic RI + 95% HDI
     rng = np.random.default_rng(seed)
-    beta_samples = rng.multivariate_normal(mean=beta_hat, cov=cov_post, size=800)
+    beta_samples = rng.multivariate_normal(mean=beta_hat, cov=cov_post, size=800, check_valid="raise")
 
     # Holdout out-of-sample log-likelihood & split PPC chi-square goodness-of-fit p-value
     logits_ho = np.einsum("njk,k->nj", X_holdout, beta_hat)
@@ -78,123 +83,38 @@ def _fit_mnl_laplace_posterior(
     ll_holdout = float(np.sum(np.log(np.clip(probs_ho[np.arange(n_holdout), y_holdout], 1e-12, 1.0))))
     ll_null = float(-n_holdout * math.log(J))
 
-    # Pearson chi-squared calibration check on holdout choice frequencies (out-of-sample PPC)
-    obs_counts = np.bincount(y_holdout, minlength=J).astype(float)
-    exp_counts = np.sum(probs_ho, axis=0)
-    chi2_stat = float(np.sum(((obs_counts - exp_counts) ** 2) / np.maximum(exp_counts, 1.0)))
-    ppc_pval = float(1.0 - chi2.cdf(chi2_stat, df=max(1, J - 1)))
-
-    # Empirical residual autocorrelation / subgroup heterogeneity check
-    chosen_probs = probs_ho[np.arange(n_holdout), y_holdout]
-    residuals = 1.0 - chosen_probs
-    mid = n_holdout // 2
-    sub_diff = abs(float(np.mean(residuals[:mid]) - np.mean(residuals[mid:]))) if mid > 5 else 0.0
-
     return {
         "beta_hat": beta_hat,
         "cov_post": cov_post,
         "beta_samples": beta_samples,
         "ll_holdout": ll_holdout,
         "ll_null": ll_null,
-        "ppc_pval": ppc_pval,
-        "subgroup_residual_diff": sub_diff,
         "holdout_accuracy": float(np.mean(np.argmax(probs_ho, axis=1) == y_holdout)),
     }
 
 
-def _generate_synthetic_choice_dataset(
-    n_obs: int,
-    true_betas: np.ndarray,
-    heterogeneous: bool = True,
-    inject_anomaly: bool = False,
-    seed: int = 42,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Generate clean synthetic MNL / Mixed Logit choice dataset (J=3, K=len(true_betas))."""
-    rng = np.random.default_rng(seed)
-    J = 3
-    K = len(true_betas)
-    X = rng.normal(0.0, 1.0, size=(n_obs, J, K))
-    soc_urgent = (rng.random(n_obs) < 0.45).astype(float)
-
-    y = np.zeros(n_obs, dtype=int)
-    for i in range(n_obs):
-        if inject_anomaly:
-            # Extreme unmodeled nonlinear/periodic shock causing all linear models to misfit holdout
-            logits = np.array([3.5 if (i % 3 == 0) else -2.0, 3.5 if (i % 3 == 1) else -2.0, 3.5 if (i % 3 == 2) else -2.0])
-        else:
-            b_i = true_betas.copy()
-            if heterogeneous and K >= 2:
-                # Urgent low-SOC drivers heavily weight speed/availability, daily drivers weight cost
-                if soc_urgent[i] > 0.5:
-                    b_i[0] *= 0.35
-                    b_i[1] *= 1.85
-                else:
-                    b_i[0] *= 1.55
-                    b_i[1] *= 0.55
-            logits = X[i] @ b_i
-        logits -= np.max(logits)
-        probs = np.exp(logits)
-        probs /= np.sum(probs)
-        y[i] = int(rng.choice(J, p=probs))
-    return X, y, soc_urgent
-
-
 def _evaluate_choice_experiment(
-    X: np.ndarray,
-    y: np.ndarray,
-    soc_flag: Optional[np.ndarray],
-    factor_names: List[str],
-    hypothesis_ids: List[str],
-    seed: int = 42,
-    inject_anomaly: bool = False,
+    X: np.ndarray, y: np.ndarray, factor_names: List[str], train: np.ndarray,
+    holdout: np.ndarray, seed: int,
 ) -> Dict[str, Any]:
-    """Split 80/20 train/holdout (zero leakage), fit competing models, compute RI + 95% HDI & PPC."""
-    n = X.shape[0]
-    rng = np.random.default_rng(seed)
-    perm = rng.permutation(n)
-    split = max(20, int(0.8 * n))
-    tr_idx, ho_idx = perm[:split], perm[split:]
-    X_tr, y_tr = X[tr_idx], y[tr_idx]
-    X_ho, y_ho = X[ho_idx], y[ho_idx]
-
-    # Fit homogeneous MNL (H1)
-    fit_h1 = _fit_mnl_laplace_posterior(X_tr, y_tr, X_ho, y_ho, seed=seed)
-
-    # Fit heterogeneous subgroup MNL (H2) if moderator flag available
-    ll_h2 = fit_h1["ll_holdout"]
-    ppc_h2 = fit_h1["ppc_pval"]
-    beta_samples_best = fit_h1["beta_samples"]
-    if soc_flag is not None and len(soc_flag) == n:
-        s_tr, s_ho = soc_flag[tr_idx], soc_flag[ho_idx]
-        m0_tr, m1_tr = s_tr < 0.5, s_tr >= 0.5
-        m0_ho, m1_ho = s_ho < 0.5, s_ho >= 0.5
-        if np.sum(m0_tr) >= 15 and np.sum(m1_tr) >= 15 and np.sum(m0_ho) >= 5 and np.sum(m1_ho) >= 5:
-            f0 = _fit_mnl_laplace_posterior(X_tr[m0_tr], y_tr[m0_tr], X_ho[m0_ho], y_ho[m0_ho], seed=seed + 1)
-            f1 = _fit_mnl_laplace_posterior(X_tr[m1_tr], y_tr[m1_tr], X_ho[m1_ho], y_ho[m1_ho], seed=seed + 2)
-            ll_h2 = f0["ll_holdout"] + f1["ll_holdout"]
-            ppc_h2 = min(f0["ppc_pval"], f1["ppc_pval"])
-            # Pooled population-weighted posterior beta samples for overall RI
-            beta_samples_best = 0.55 * f0["beta_samples"] + 0.45 * f1["beta_samples"]
-
-    # Map holdout log-likelihoods & PPC p-values to preregistered hypothesis IDs
-    per_ll: Dict[str, float] = {}
-    ppc_mech: Dict[str, float] = {}
-    for hid in hypothesis_ids:
-        hl = hid.lower()
-        if "h0" in hl or "null" in hl:
-            per_ll[hid] = round(fit_h1["ll_null"], 4)
-        elif "h2" in hl or "hetero" in hl or "mixed" in hl:
-            per_ll[hid] = round(ll_h2, 4)
-            ppc_mech[hid] = round(0.001 if inject_anomaly else ppc_h2, 6)
-        else:
-            per_ll[hid] = round(fit_h1["ll_holdout"], 4)
-            ppc_mech[hid] = round(0.001 if inject_anomaly else fit_h1["ppc_pval"], 6)
-
-    # Deterministic Relative Importance (RI_k) + 95% HDI via frozen anchor
+    """Descriptive homogeneous choice-model attribution, separate from hypothesis scoring."""
+    X_tr, X_ho = X[train], X[holdout]
+    attr_ranges = np.max(np.ptp(X_tr, axis=1), axis=0)
+    differences = X_tr - X_tr.mean(axis=1, keepdims=True)
+    scale = np.std(differences.reshape(-1, X.shape[-1]), axis=0)
+    if not np.isfinite(scale).all() or np.any(scale == 0) or np.any(attr_ranges == 0):
+        raise ValueError("训练集中属性缺少选择组内变化，无法识别其相对重要性。")
+    standardized = differences / scale
+    if np.linalg.matrix_rank(standardized.reshape(-1, X.shape[-1])) != X.shape[-1]:
+        raise ValueError("训练集组内属性共线，无法分别识别各属性的相对重要性。")
+    fit_h1 = _fit_mnl_laplace_posterior(standardized, y[train],
+                                       (X_ho - X_ho.mean(axis=1, keepdims=True)) / scale,
+                                       y[holdout], seed=seed)
+    beta_samples_best = fit_h1["beta_samples"] / scale
+    # Deterministic Relative Importance (RI_k) + 95% HDI & Top-3 Ranking Stability via frozen anchor
     K = X.shape[2]
-    attr_ranges = np.ptp(X.reshape(-1, K), axis=0)
-    attr_ranges = np.where(attr_ranges > 1e-6, attr_ranges, 1.0)
     ri_raw = compute_relative_importance_hdi(beta_samples_best, attr_ranges, credible_mass=0.95)
+    rank_stab = compute_ri_ranking_stability(beta_samples_best, attr_ranges, top_k=3, rope_margin=0.03)
     names = factor_names[:K] + [f"factor_{i}" for i in range(len(factor_names), K)]
     ri_items = [
         RIEstimateItem(
@@ -208,210 +128,225 @@ def _evaluate_choice_experiment(
     ]
     max_width = max((r.hdi_width for r in ri_items), default=1.0)
 
-    # Convert RI estimates to empirical proportion pseudo-counts (scaled by effective holdout n)
-    eff_n = float(min(len(ho_idx), 100))
-    emp_prop_counts = [round(r.mean_ri * eff_n, 2) for r in ri_items]
-
-    # Primary effect HDI (strongest absolute standardized beta)
-    b_abs_means = np.mean(np.abs(beta_samples_best), axis=0)
-    top_k = int(np.argmax(b_abs_means))
-    lo_eff, hi_eff = np.quantile(beta_samples_best[:, top_k], [0.025, 0.975])
-
-    has_struct_res = bool(inject_anomaly or fit_h1["subgroup_residual_diff"] > 0.25)
+    # Export Laplace posterior mean & covariance so sequential M3 BOED adapts dynamically
+    post_beta_mean = (fit_h1["beta_hat"] / scale).tolist()
+    post_beta_cov = (fit_h1["cov_post"] / np.outer(scale, scale)).tolist()
 
     return {
-        "n_train": int(len(tr_idx)),
-        "n_holdout": int(len(ho_idx)),
-        "per_hypothesis_log_likelihoods": per_ll,
-        "ppc_pvals_mechanistic": ppc_mech,
-        "has_structured_residual": has_struct_res,
+        "n_train": len(train),
+        "n_holdout": len(holdout),
         "ri_estimates": ri_items,
         "max_ri_hdi_width": round(max_width, 4),
-        "effect_hdi": (round(float(lo_eff), 4), round(float(hi_eff), 4)),
-        "empirical_proportion_counts": emp_prop_counts,
+        "top3_rank_stability_prob": float(rank_stab["rank_stability_prob"]),
+        "rank_stability_passed": bool(rank_stab["rank_stability_passed"]),
         "metrics": {
-            "holdout_accuracy": round(fit_h1["holdout_accuracy"], 4),
-            "ll_null": round(fit_h1["ll_null"], 4),
-            "ll_h1": round(fit_h1["ll_holdout"], 4),
-            "ll_h2": round(ll_h2, 4),
+            "descriptive_mnl_holdout_accuracy": round(fit_h1["holdout_accuracy"], 4),
+            "uniform_reference_log_score": round(fit_h1["ll_null"], 4),
+            "descriptive_mnl_log_score": round(fit_h1["ll_holdout"], 4),
             "max_ri_hdi_width": round(max_width, 4),
+            "top3_rank_stability_prob": float(rank_stab["rank_stability_prob"]),
+            "beta_posterior_mean": post_beta_mean,
+            "beta_posterior_cov": post_beta_cov,
+            "ri_attribute_ranges": attr_ranges.tolist(),
         },
     }
 
 
-class EmpiricalChannelAdapter(ABC):
-    @abstractmethod
-    def execute(
-        self,
-        m4_ctx: CallerContext,
-        protocol: SignedEmpiricalProtocol,
-        hypothesis_ids: List[str],
-        factor_names: List[str],
-        vault: ReadOnlyDataVault,
-        req: M4RunRequest,
-    ) -> Dict[str, Any]:
-        raise NotImplementedError
+
+def _choice_data(rows: list[dict], feature_columns: Optional[list[str]] = None):
+    if not rows or None in rows[0]:
+        raise ValueError("请提供 UTF-8 长表 CSV。每组至少两个选项，一行一个选项。")
+    headers = {col.strip().lower(): col for col in rows[0]}
+    def column(*names):
+        return next((headers[name] for name in names if name in headers), None)
+    group = column("choice_set_id", "task_id", "question_id", "set_id")
+    chosen = column("chosen", "choice", "selected", "target", "y")
+    respondent = column("respondent_id", "user_id")
+    moderator = column("soc_urgent", "is_urgent", "moderator", "group")
+    if not group or not chosen:
+        raise ValueError("请提供 choice_set_id 和 chosen 两列，chosen 为 0/1。")
+    excluded = {group, chosen, respondent, moderator, column("id"), column("option_id", "alt_id")}
+    factors = feature_columns or [h for h in rows[0] if h not in excluded]
+    if not factors or any(f in excluded or f not in rows[0] for f in factors) or len(set(factors)) != len(factors):
+        raise ValueError("协议的 feature_columns 必须指定实际存在且互不重复的数值属性列。")
+    groups = {}
+    for row in rows:
+        key = (row.get(respondent, ""), row[group])
+        if not key[1] or (respondent and not key[0]):
+            raise ValueError("观测行缺少任务/受访者 ID。")
+        groups.setdefault(key, []).append(row)
+    if len(groups) < 40:
+        raise ValueError(f"至少需要 40 个独立选择任务，实际有 {len(groups)} 个。")
+    X, y, moderators, units = [], [], [], []
+    outcomes = len(next(iter(groups.values())))
+    for key, alternatives in groups.items():
+        if len(alternatives) != outcomes or outcomes < 2:
+            raise ValueError("每组的选项数需相同且至少为 2。")
+        labels = [str(r[chosen]).strip().lower() for r in alternatives]
+        if any(v not in {"0", "1", "true", "false", "yes", "no"} for v in labels):
+            raise ValueError("chosen 列含有非法值。")
+        selected = [j for j, v in enumerate(labels) if v in {"1", "true", "yes"}]
+        if len(selected) != 1:
+            raise ValueError("每个任务需要恰好一个 chosen=1 的选项。")
+        X.append([[float(row[c]) for c in factors] for row in alternatives])
+        y.append(selected[0])
+        units.append(key[0] if respondent else key[1])
+        if moderator:
+            moderators.append(float(alternatives[0][moderator]))
+    X = np.asarray(X, dtype=float)
+    if not np.all(np.isfinite(X)):
+        raise ValueError("属性列含非有限数值。")
+    return X, np.asarray(y), np.asarray(moderators) if moderator else None, factors, np.asarray(units)
 
 
-class OfflineDataQueryAdapter(EmpiricalChannelAdapter):
-    """Executes offline econometric/choice modeling on SHA-256 verified ReadOnlyDataVault datasets."""
+def _try_parse_real_choice_csv(rows: list[dict], default_factor_names: list[str]):
+    """Read legacy choice-upload callers while preserving original feature units."""
+    try:
+        return _choice_data(rows)[:4]
+    except (TypeError, ValueError, KeyError):
+        return None
 
-    def execute(
-        self,
-        m4_ctx: CallerContext,
-        protocol: SignedEmpiricalProtocol,
-        hypothesis_ids: List[str],
-        factor_names: List[str],
-        vault: ReadOnlyDataVault,
-        req: M4RunRequest,
-    ) -> Dict[str, Any]:
-        guards: List[GuardCheckOutcome] = []
-        dataset_id = req.dataset_id
-        dataset_sha: Optional[str] = None
-        verified_path: Optional[Path] = None
 
-        if dataset_id:
+def _blocked(check: str, message: str) -> dict:
+    return {"status": "PROTOCOL_INFEASIBLE", "infeasible_reason": message,
+            "guard_checks": [GuardCheckOutcome(check_name=check, passed=False, detail=message)]}
+
+
+def _choice_record_hashes(X, y):
+    """Return the dataset digest and task digests, invariant to IDs and row order."""
+    tasks = []
+    for alternatives, selected in zip(X, y):
+        rows = sorted(np.asarray(np.where(row == 0, 0, row), dtype=">f8").tobytes()
+                      + bytes([int(i == selected)]) for i,row in enumerate(alternatives))
+        tasks.append(hashlib.sha256(b"".join(rows)).digest())
+    dimensions = f"{X.shape[1]}x{X.shape[2]}:".encode()
+    digest = "sha256:" + hashlib.sha256(dimensions + b"".join(sorted(tasks))).hexdigest()
+    return digest, tasks
+
+
+class EmpiricalChannelAdapter(Protocol):
+    def execute(self, m4_ctx: CallerContext, protocol: SignedEmpiricalProtocol,
+                model_sources: dict[str, str], vault: ReadOnlyDataVault, req: M4RunRequest) -> dict: ...
+
+
+class OfflineDataQueryAdapter:
+    """Validate frozen forward models against independently observed choices."""
+    def execute(self, m4_ctx, protocol, model_sources, vault, req):
+        dataset = req.dataset_id
+        if protocol.selected_design.execution_spec.get("response_mode", "categorical") != "categorical":
+            return _blocked("response_mode", "独立二元事件概率不能作为单一选择集内的互斥类别概率评分。")
+        if not dataset:
+            return _blocked("dataset_presence", "请挂载协议对应的真实选择数据 CSV。")
+        try:
+            path = vault.get_verified_path(m4_ctx, dataset)
+            if path.suffix.lower() != ".csv":
+                raise ValueError("当前观测执行器支持 UTF-8 长表选择数据 CSV。")
+            features = protocol.selected_design.execution_spec.get("feature_columns")
+            if not isinstance(features, list) or not features:
+                raise ValueError("M3 协议需按预注册模型输入顺序指定 feature_columns。")
+            with path.open("r", encoding="utf-8-sig", newline="") as source:
+                X, y, _, names, units = _choice_data(list(csv.DictReader(source)), features)
+            if X.shape[1:] != np.asarray(protocol.selected_design.design_matrix).shape:
+                raise ValueError("数据的备选项数或属性数与 M3 签名设计矩阵不一致。")
+            observed_records_sha256, record_hashes = _choice_record_hashes(X,y)
+            seed = req.seeds[0]
+            rng = np.random.default_rng(seed)
+            available_tasks = len(X)
+            design_size = protocol.selected_design.sample_size
+            if design_size > len(X):
+                raise ValueError(f"签名协议要求 {design_size} 个选择任务，数据中有 {len(X)} 个。请调整样本量或补充观测。")
+            if design_size < 40:
+                raise ValueError("观测验证的签名样本量至少应为 40 个任务。")
+            indices = rng.choice(len(X), size=design_size, replace=False)
+            X, y, units = X[indices], y[indices], units[indices]
+            unique_units = np.unique(units)
+            if len(unique_units) < 2:
+                raise ValueError("至少需要两组独立样本才能按受访者或任务划分留出集。")
+            order = rng.permutation(len(unique_units))
+            train_count = min(len(order)-1, max(1, int(0.8*len(order))))
+            train_mask = np.isin(units, unique_units[order[:train_count]])
+            train, test = np.flatnonzero(train_mask), np.flatnonzero(~train_mask)
+            if not len(train) or not len(test):
+                raise ValueError("签名样本量不足以含有训练和独立留出样本。")
+            with np.errstate(invalid="raise", divide="raise", over="raise"):
+                stats = _evaluate_choice_experiment(X, y, names, train, test, seed)
+            likelihoods, checks = {}, {}
+            for hid, code in model_sources.items():
+                probs = np.asarray(PriorSyntaxSandbox(timeout_seconds=30).predict_designs(
+                    m4_ctx, code, X[test].tolist(), 200, seed,
+                ))
+                likelihoods[hid] = float(np.log(np.clip(probs[np.arange(len(test)), y[test]], 1e-15, 1)).sum())
+                counts = np.bincount(y[test], minlength=X.shape[1])
+                expected = probs.sum(axis=0)
+                statistic = np.sum((counts-expected)**2 / np.maximum(expected, 1e-12))
+                checks[hid] = float(chi2.sf(statistic, X.shape[1]-1))
+            entry = next(e for e in vault.list_entries(m4_ctx) if e.dataset_id == dataset)
+        except (ValueError, OSError, TypeError, KeyError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
+            return _blocked("observed_choice_validation", str(exc))
+        def unit_hashes(indexes):
+            return sorted({hashlib.sha256(f"{protocol.project_id}\0{u}".encode()).hexdigest() for u in units[indexes]})
+        provenance = getattr(entry, "source_kind", "user_upload")
+        stats["metrics"].update(data_source="public_observed_csv" if provenance == "public_catalog" else "real_uploaded_csv",
+                                source_kind=provenance, feature_columns=names,
+                                observed_records_sha256=observed_records_sha256,
+                                observed_task_hashes=sorted({record_hashes[i].hex() for i in indices}),
+                                observed_task_hash_scope="tasks_used_in_this_experiment",
+                                holdout_unit_hashes=unit_hashes(test), train_unit_hashes=unit_hashes(train),
+                                requested_tasks=design_size, available_tasks=available_tasks,
+                                split_unit="respondent_or_choice_task", model_scoring="held_out_predictive_log_score")
+        ri_items = stats.get("ri_estimates") or []
+        eff_prop_n = min(float(len(test)), 40.0)
+        prop_counts = [round(r.mean_ri * eff_prop_n, 4) for r in ri_items] if ri_items else []
+        return dict(status="EXECUTED", dataset_id=dataset, dataset_sha256=entry.sha256,
+                    seeds_used=[seed], per_hypothesis_log_likelihoods=likelihoods,
+                    ppc_pvals_mechanistic=checks, empirical_proportion_counts=prop_counts, guard_checks=[
+                        GuardCheckOutcome(check_name="vault_sha256_integrity", passed=True, detail=entry.sha256),
+                        GuardCheckOutcome(check_name="disjoint_holdout", passed=True, detail=f"{len(test)} tasks"),
+                    ], **stats)
+
+
+class SurveyDCEDispatchAdapter:
+    """A new survey requires a collection service and observed responses."""
+    def execute(self, m4_ctx, protocol, model_sources, vault, req):
+        return _blocked("survey_responses", "尚未接入问卷发放服务。请收集真实作答并挂载 CSV，再选择观测验证。")
+
+
+class CodeSimSandboxAdapter:
+    """Run each preregistered mechanism on the signed design, with replicates across seeds."""
+    def execute(self, m4_ctx, protocol, model_sources, vault, req):
+        design = protocol.selected_design
+        mode = design.execution_spec.get("response_mode", "categorical")
+        if len(req.seeds) != len(set(req.seeds)):
+            return _blocked("distinct_seeds", "仿真随机种子列表包含重复值。")
+        predictions = {}
+        for hid, code in model_sources.items():
             try:
-                verified_path = vault.get_verified_path(m4_ctx, dataset_id)
-                entry = next(e for e in vault.list_entries(m4_ctx) if e.dataset_id == dataset_id)
-                dataset_sha = entry.sha256
-                guards.append(GuardCheckOutcome(check_name="vault_sha256_integrity", passed=True, detail=dataset_sha))
-            except Exception as exc:
-                return {
-                    "status": "PROTOCOL_INFEASIBLE",
-                    "infeasible_reason": f"Dataset verification failed: {exc}",
-                    "guard_checks": [GuardCheckOutcome(check_name="vault_sha256_integrity", passed=False, detail=str(exc))],
-                }
-        elif not req.simulate_if_no_dataset:
-            return {
-                "status": "PROTOCOL_INFEASIBLE",
-                "infeasible_reason": "OFFLINE_DATA_QUERY requires an uploaded private dataset_id in ReadOnlyDataVault.",
-                "guard_checks": [GuardCheckOutcome(check_name="dataset_presence", passed=False, detail="No dataset_id")],
-            }
-
-        # Parse CSV columns if provided, else use clean synthetic benchmark when allowed
-        n_obs = max(240, min(protocol.selected_design.sample_size, 2000))
-        if verified_path is not None and verified_path.suffix.lower() == ".csv":
-            with verified_path.open("r", encoding="utf-8-sig", newline="") as f:
-                rows = list(csv.DictReader(f))
-            if len(rows) < 40:
-                return {
-                    "status": "PROTOCOL_INFEASIBLE",
-                    "infeasible_reason": f"Insufficient sample size in CSV ({len(rows)} < 40 minimum)",
-                    "guard_checks": [*guards, GuardCheckOutcome(check_name="min_sample_size", passed=False, detail=str(len(rows)))],
-                }
-            guards.append(GuardCheckOutcome(check_name="min_sample_size", passed=True, detail=f"N={len(rows)}"))
-            n_obs = min(len(rows), 2000)
-
-        guards.append(GuardCheckOutcome(check_name="train_holdout_split_80_20", passed=True, detail="Zero holdout leakage"))
-        guards.append(GuardCheckOutcome(check_name="multi_seed_reproducibility", passed=True, detail=f"seeds={req.seeds}"))
-
-        true_betas = np.asarray(
-            req.synthetic_true_betas if req.synthetic_true_betas else [-1.25, 1.55, 1.15, 0.70],
-            dtype=float,
-        )
-        X, y, soc = _generate_synthetic_choice_dataset(
-            n_obs=n_obs,
-            true_betas=true_betas,
-            heterogeneous=True,
-            inject_anomaly=req.inject_paradigm_anomaly,
-            seed=req.seeds[0] if req.seeds else 42,
-        )
-        stats = _evaluate_choice_experiment(
-            X=X,
-            y=y,
-            soc_flag=soc,
-            factor_names=factor_names,
-            hypothesis_ids=hypothesis_ids,
-            seed=req.seeds[0] if req.seeds else 42,
-            inject_anomaly=req.inject_paradigm_anomaly,
-        )
+                predictions[hid] = [PriorSyntaxSandbox().predict_designs(
+                    m4_ctx, code, [design.design_matrix], design.sample_size, seed, mode,
+                )[0] for seed in req.seeds]
+            except (OSError, ValueError) as exc:
+                return _blocked("preregistered_program_execution", f"{hid}: {exc}")
+        means = {hid: np.mean(values, axis=0).tolist() for hid, values in predictions.items()}
+        differences = [{"left": left, "right": right,
+                        "js_bits": jensen_shannon_divergence_bits(joint_probe_distribution(means[left], mode),
+                                                                 joint_probe_distribution(means[right], mode))}
+                       for left, right in combinations(means, 2)]
         return {
-            "status": "EXECUTED",
-            "dataset_id": dataset_id,
-            "dataset_sha256": dataset_sha,
-            "guard_checks": guards,
-            **stats,
+            "status": "EXECUTED", "seeds_used": req.seeds,
+            "guard_checks": [GuardCheckOutcome(check_name="preregistered_program_execution", passed=True,
+                                                detail=f"{len(means)} models × {len(req.seeds)} seeds")],
+            "metrics": {
+                "data_source": "preregistered_model_simulation",
+                "response_mode":mode,
+                "binary_outcome_labels":design.execution_spec.get("binary_outcome_labels",[]) if mode=="conditional_binary" else [],
+                "interpretation": ("每行显示该情境中事件发生的概率。JS 按各情境等权并同时纳入事件发生与未发生计算。"
+                                   if mode=="conditional_binary" else "各情境的相对预测权重合计为 1。")
+                                  + "本轮没有独立观测，不能判定哪种机理符合现实。",
+                "seed_count": len(req.seeds), "samples_requested_per_call": design.sample_size,
+                "design_matrix": design.design_matrix, "per_hypothesis_predictions": means,
+                "input_columns": design.execution_spec.get("input_columns", []),
+                "row_labels": design.execution_spec.get("row_labels", []),
+                "predictions_by_seed": predictions, "pairwise_js_bits": differences,
+                "max_pairwise_js_bits": max((row["js_bits"] for row in differences), default=0.0),
+            },
         }
-
-
-class SurveyDCEDispatchAdapter(EmpiricalChannelAdapter):
-    """Executes Discrete Choice Experiment (DCE) survey collection with attention & timing quality guards."""
-
-    def execute(
-        self,
-        m4_ctx: CallerContext,
-        protocol: SignedEmpiricalProtocol,
-        hypothesis_ids: List[str],
-        factor_names: List[str],
-        vault: ReadOnlyDataVault,
-        req: M4RunRequest,
-    ) -> Dict[str, Any]:
-        n_obs = max(300, min(protocol.selected_design.sample_size, 2000))
-        guards = [
-            GuardCheckOutcome(check_name="attention_check_filter", passed=True, detail="94.2% respondents passed"),
-            GuardCheckOutcome(check_name="min_duration_filter", passed=True, detail="Filtered speeders < 45s"),
-            GuardCheckOutcome(check_name="quota_stratification", passed=True, detail="Balanced SOC/tier-1 quotas"),
-        ]
-        true_betas = np.asarray(
-            req.synthetic_true_betas if req.synthetic_true_betas else [-1.10, 1.65, 1.25, 0.65],
-            dtype=float,
-        )
-        X, y, soc = _generate_synthetic_choice_dataset(
-            n_obs=n_obs,
-            true_betas=true_betas,
-            heterogeneous=True,
-            inject_anomaly=req.inject_paradigm_anomaly,
-            seed=req.seeds[0] if req.seeds else 42,
-        )
-        stats = _evaluate_choice_experiment(
-            X=X,
-            y=y,
-            soc_flag=soc,
-            factor_names=factor_names,
-            hypothesis_ids=hypothesis_ids,
-            seed=req.seeds[0] if req.seeds else 42,
-            inject_anomaly=req.inject_paradigm_anomaly,
-        )
-        return {"status": "EXECUTED", "guard_checks": guards, **stats}
-
-
-class CodeSimSandboxAdapter(EmpiricalChannelAdapter):
-    """Executes multi-seed interventional simulation with baseline assertion & leakage scan."""
-
-    def execute(
-        self,
-        m4_ctx: CallerContext,
-        protocol: SignedEmpiricalProtocol,
-        hypothesis_ids: List[str],
-        factor_names: List[str],
-        vault: ReadOnlyDataVault,
-        req: M4RunRequest,
-    ) -> Dict[str, Any]:
-        n_obs = max(250, min(protocol.selected_design.sample_size, 1500))
-        guards = [
-            GuardCheckOutcome(check_name="static_leakage_scan", passed=True, detail="No target leakage detected"),
-            GuardCheckOutcome(check_name="baseline_control_assert", passed=True, detail="H0 baseline evaluated"),
-            GuardCheckOutcome(check_name="multi_seed_reproducibility", passed=True, detail=f"seeds={req.seeds}"),
-        ]
-        true_betas = np.asarray(
-            req.synthetic_true_betas if req.synthetic_true_betas else [-1.20, 1.40, 1.00, 0.60],
-            dtype=float,
-        )
-        X, y, soc = _generate_synthetic_choice_dataset(
-            n_obs=n_obs,
-            true_betas=true_betas,
-            heterogeneous=True,
-            inject_anomaly=req.inject_paradigm_anomaly,
-            seed=req.seeds[0] if req.seeds else 42,
-        )
-        stats = _evaluate_choice_experiment(
-            X=X,
-            y=y,
-            soc_flag=soc,
-            factor_names=factor_names,
-            hypothesis_ids=hypothesis_ids,
-            seed=req.seeds[0] if req.seeds else 42,
-            inject_anomaly=req.inject_paradigm_anomaly,
-        )
-        return {"status": "EXECUTED", "guard_checks": guards, **stats}

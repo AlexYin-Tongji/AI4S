@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from rsi.types import (
     EvidenceGrade,
+    EvidenceScope,
     HardCoreStatus,
     HypothesisRole,
     PAGEndpoint,
@@ -36,12 +37,19 @@ class HardCoreAxiom(BaseModel):
     version: int = 1
 
 
+class CalibratedChoice(BaseModel):
+    question: str
+    value: str
+    purpose: str = "other"
+
+
 class ResearchScope(BaseModel):
     population: str
     scenario: str
-    time_window: str = "2024-2026"
+    time_window: str = "unspecified"
     region: str = "unspecified"
     exclusions: List[str] = Field(default_factory=list)
+    calibrated_choices: Dict[str, CalibratedChoice] = Field(default_factory=dict)
     status: HardCoreStatus = HardCoreStatus.DRAFT_PENDING_HUMAN
 
 
@@ -99,6 +107,10 @@ class CausalEdgeRecord(BaseModel):
     beta_vague: float = 1.0
     emp_k: float = 0.0
     emp_n: float = 0.0
+    # Separated in-silico computational sufficient statistics (never mixed into emp_k/emp_n)
+    sim_k: float = 0.0
+    sim_n: float = 0.0
+    evidence_scope: EvidenceScope = EvidenceScope.LITERATURE_ONLY
     # 5-state underlying Dirichlet evidence vector (u->v, v->u, u<->v, u<=>_conf v, none)
     causal_r_vec: Tuple[float, float, float, float, float] = (0.8, 0.0, 0.4, 0.4, 0.2)
     # Materialized view fields (moment-matched / projected)
@@ -132,6 +144,7 @@ class ParameterCluster(BaseModel):
     posterior_sd: List[float] = Field(default_factory=list)
     w_lit_post: float = 0.70
     bf_conflict: float = 1.0
+    evidence_scope: EvidenceScope = EvidenceScope.LITERATURE_ONLY
     active: bool = True
     valid_from: str = Field(default_factory=_utc_now)
 

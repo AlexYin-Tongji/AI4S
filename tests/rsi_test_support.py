@@ -1,8 +1,9 @@
-"""Built-in offline demo gateway & corpus for instant zero-key UI walkthrough (EV Charging case)."""
+"""Test-only charging-choice corpus and scripted model responses for deterministic fixtures."""
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Sequence
 
 from rsi.llm import LLMGateway, LLMMessage, MockLLMProvider, PrivilegedLLM, QuarantinedLLM
@@ -423,6 +424,11 @@ def build_demo_gateway_and_router() -> tuple[LLMGateway, CompositeSearchRouter]:
                             "model_program_code": h2_code,
                         },
                     ],
+                    "probe": {
+                        "columns": ["费用", "功率", "空闲率", "可靠性"],
+                        "row_labels": ["站点 A", "站点 B", "站点 C"],
+                        "rows": [[-0.9, 1.0, 0.7, 0.2], [0.8, -0.6, -0.3, 0.1], [0.1, 0.2, 0.4, 0.9]],
+                    },
                     "design_notes": "基于 M1 界定子图与 T3 异质性证据构建独立 H0 + 同质 MNL + SOC 调节 Mixed Logit 竞争假设群。",
                 },
                 ensure_ascii=False,
@@ -447,16 +453,21 @@ def build_demo_gateway_and_router() -> tuple[LLMGateway, CompositeSearchRouter]:
             )
 
         if tag == "m3_proposer":
+            prompt = messages[-1].content
+            found = re.search(r"ds_[0-9a-f]+", prompt)
+            observed = {"dataset_id": found.group(0) if found else "",
+                        "feature_columns": ["cost", "power", "availability", "reliability"]}
             return json.dumps(
                 {
                     "candidates": [
                         {
                             "design_id": "des_offline_stratified",
+                            "execution_spec": observed,
                             "title": "分层离线离散选择计量检验（80/20 留出折 + SOC 交互项）",
                             "channel": "OFFLINE_DATA_QUERY",
                             "description": "在只读数据卷样本上执行 80/20 留出折 MNL vs SOC 分层 Mixed Logit 似然对比与 95% HDI 占比估计",
                             "cost": 15.0,
-                            "sample_size": 1200,
+                            "sample_size": 70,
                             "design_matrix": [
                                 [-1.1, 1.3, 0.8, 0.3],
                                 [1.0, -0.9, -0.5, 0.2],
@@ -482,11 +493,12 @@ def build_demo_gateway_and_router() -> tuple[LLMGateway, CompositeSearchRouter]:
                         },
                         {
                             "design_id": "des_weak_cheap",
+                            "execution_spec": observed,
                             "title": "低对比度廉价粗筛抽样",
                             "channel": "OFFLINE_DATA_QUERY",
                             "description": "属性区分度较弱的小样本抽样",
                             "cost": 12.0,
-                            "sample_size": 80,
+                            "sample_size": 40,
                             "design_matrix": [
                                 [0.1, 0.1, 0.1, 0.1],
                                 [0.0, 0.0, 0.0, 0.0],

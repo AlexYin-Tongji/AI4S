@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from rsi.anchor.citation_verifier import CitationVerifier
+
 import json
 from pathlib import Path
 from typing import Sequence
@@ -394,6 +396,7 @@ async def test_m0_golden_e2e_revise_then_approve_ev_charging(tmp_path: Path) -> 
     traces = MetaTraceStore(evolve_db)
 
     pipeline = M0ColdStartPipeline(
+        citation_verifier=CitationVerifier(online=False),
         kb=kb,
         llm=gw,
         search_router=router,
@@ -544,6 +547,7 @@ async def test_m0_hag_stop_branch_generates_exploratory_report(tmp_path: Path) -
     kb = KnowledgeBase("proj_ev_stop", tmp_path / "proj_ev_stop")
     evolve_db = tmp_path / "meta_stop.sqlite3"
     pipeline = M0ColdStartPipeline(
+        citation_verifier=CitationVerifier(online=False),
         kb=kb,
         llm=gw,
         search_router=router,
@@ -568,3 +572,76 @@ def test_cli_help_smoke() -> None:
     r2 = runner.invoke(cli_app, ["m0", "--help"])
     assert r2.exit_code == 0
     assert "start" in r2.stdout
+
+
+def test_cli_workspace_review_and_loop_share_the_workbench_journal(tmp_path, monkeypatch, formal_api, choice_csv):
+    from fastapi.testclient import TestClient
+    from rsi.m2 import ReviewRequiredError
+    from rsi.ui.runs import RunJournal
+    from rsi.ui.server import create_app
+
+    data_dir, workspace = tmp_path / "state", tmp_path / "research"
+    monkeypatch.setenv("RSI_DATA_DIR", str(data_dir))
+    dataset = tmp_path / "choices.csv"
+    dataset.write_bytes(choice_csv)
+    runner = CliRunner()
+    pid = "cli_research"
+    started = runner.invoke(cli_app, ["m0", "start", "Study charging-station choice", "--project", pid,
+                                      "--workspace", str(workspace), "--non-interactive"])
+    assert started.exit_code == 0, (started.output, started.exception)
+    client = TestClient(create_app(data_dir=data_dir))
+    def runs():
+        response = client.get("/api/runs", params={"project_id": pid})
+        assert response.status_code == 200
+        return response.json()["runs"]
+    first = runs()[0]
+    assert first["kind"] == "m0" and first["run_id"] in started.output
+    assert (workspace / "runs" / f"{first['run_id']}.json").is_file()
+
+    # HTTP callers cannot ask the server to open a host path. The local HAG command can submit that user's file.
+    patch = HumanRevisionPatch(decision=HAGDecision.APPROVE, upload_dataset_paths=[str(dataset)],
+                               selected_slots={"empirical_channel": "OFFLINE_DATA_QUERY"})
+    web_feedback = client.post(f"/api/projects/{pid}/m0/feedback", json={"patch": patch.model_dump(mode="json")})
+    assert web_feedback.status_code == 422
+    monkeypatch.setattr("rsi.cli.main._prompt_human_patch", lambda package: patch)
+    reviewed = runner.invoke(cli_app, ["m0", "review", pid])
+    assert reviewed.exit_code == 0, (reviewed.output, reviewed.exception)
+    assert [item["kind"] for item in runs()] == ["feedback", "m0"]
+
+    # A CLI cannot launch another research writer while the workbench is already using this project.
+    with RunJournal(data_dir).lease(pid):
+        busy = runner.invoke(cli_app, ["loop", "run", pid, "--budget", "15"])
+    assert busy.exit_code == 1 and len(runs()) == 2
+
+    completed = runner.invoke(cli_app, ["loop", "run", pid, "--budget", "15"])
+    assert completed.exit_code == 0, (completed.output, completed.exception)
+    record = client.get("/api/runs/" + runs()[0]["run_id"]).json()["run"]
+    assert record["result"]["latest_telemetry"]["metrics"]["data_source"] == "real_uploaded_csv"
+    assert record["result"]["budget_remaining"] == 0
+    assert record["result"]["latest_audit"]["explanation_markdown"] and record["run_id"] in completed.output
+    assert {"M1", "M2", "M3", "M4", "M5"} <= {event["stage"] for event in record["events"]}
+    hset_id = record["result"]["latest_preregistration"]["hypothesis_set"]["hypothesis_set_id"]
+    objective_id = record["result"]["latest_objective"]["objective_id"]
+
+    async def pending_review(self, config, *, on_progress, on_detail):
+        assert config.resume_hypothesis_set_id == hset_id or config.resume_objective_id == objective_id
+        raise ReviewRequiredError("Revision required: unresolved threshold.")
+    monkeypatch.setattr("rsi.ui.server.InnerLoopOrchestrator.run", pending_review)
+    paused = runner.invoke(cli_app, ["loop", "run", pid])
+    assert paused.exit_code == 0 and "unresolved threshold" in paused.output
+    explicit = runner.invoke(cli_app, ["loop", "run", pid, "--hypotheses", hset_id])
+    assert explicit.exit_code == 0 and "unresolved threshold" in explicit.output
+    last = runs()[0]
+    saved = json.loads((workspace / "runs" / f"{last['run_id']}.json").read_text(encoding="utf-8"))
+    assert saved["status"] == "needs_revision" and saved["parameters"]["resume_hypothesis_set_id"] == hset_id
+    explicit_goal = runner.invoke(cli_app, ["loop", "run", pid, "--objective", objective_id])
+    assert explicit_goal.exit_code == 0 and "unresolved threshold" in explicit_goal.output
+    assert client.get("/api/runs/" + runs()[0]["run_id"]).json()["run"]["parameters"]["resume_objective_id"] == objective_id
+
+    async def unavailable(self, config, *, on_progress, on_detail):
+        raise ConnectionError("Test provider unavailable")
+    monkeypatch.setattr("rsi.ui.server.InnerLoopOrchestrator.run", unavailable)
+    failed = runner.invoke(cli_app, ["loop", "run", pid])
+    assert failed.exit_code == 1 and "Test provider unavailable" in failed.output
+    assert runs()[0]["status"] == "failed"
+    assert runner.invoke(cli_app, ["loop", "run", "missing_project"]).exit_code == 1

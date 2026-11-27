@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from rsi.anchor.citation_verifier import CitationVerifier
 from rsi.config import RSISettings
+from rsi.workspaces import ProjectCatalog, safe_project_file
 from rsi.evolve.registry import EvolveBlockRegistry
 from rsi.evolve.trace_store import MetaTraceStore
 from rsi.kb.manager import KnowledgeBase
 from rsi.kb.models import VariableNode
+from rsi.kb.t0_hardcore import ImmutableHardCoreError
 from rsi.llm.gateway import LLMGateway
-from rsi.m0.bootstrapper import KBBootstrapper
+from rsi.m0.bootstrapper import KBBootstrapper, detect_literature_conflicts
 from rsi.m0.diff_logger import AlignmentDiffLogger
 from rsi.m0.hag import HAGController
 from rsi.m0.prompts import seed_m0_evolve_blocks
@@ -51,13 +54,15 @@ class M0ColdStartPipeline:
         citation_verifier: Optional[CitationVerifier] = None,
         m0_u_min: float = 0.50,
         default_w_vague: float = 0.30,
+        input_directory: Path | None = None,
     ) -> None:
         self.kb = kb
+        self.input_directory = input_directory
         self.llm = llm
         self.evolve_registry = evolve_registry
         seed_m0_evolve_blocks(self.evolve_registry)
 
-        verifier = citation_verifier or CitationVerifier(online=False)
+        verifier = citation_verifier or CitationVerifier(online=True)
         self.scoper = IntentScoper(llm=llm, evolve_registry=evolve_registry)
         self.retriever = SnowballRetriever(
             llm=llm,
@@ -96,40 +101,65 @@ class M0ColdStartPipeline:
             llm=llm or LLMGateway.from_settings(settings),
             search_router=search_router or CompositeSearchRouter.from_settings(settings),
             evolve_registry=EvolveBlockRegistry(evolve_db),
-            trace_store=MetaTraceStore(evolve_db),
+            trace_store=MetaTraceStore(evolve_db, kb.project_dir),
             citation_verifier=CitationVerifier(online=settings.online_citation_verify),
             m0_u_min=settings.m0_min_uncertainty,
             default_w_vague=settings.rmap_default_w_vague,
+            input_directory=ProjectCatalog(settings.data_dir).input_directory(project_id),
         )
 
     def _save_state(self, state: _M0SessionState) -> None:
-        self._state_path.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+        temporary = self._state_path.with_suffix(f".{uuid4().hex}.tmp")
+        try:
+            temporary.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+            temporary.replace(self._state_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _load_state(self) -> _M0SessionState:
-        if not self._state_path.exists():
+        return self.read_session(self.kb.project_dir)
+
+    @staticmethod
+    def read_session(project_dir: Path) -> _M0SessionState:
+        path = project_dir / "m0_session.json"
+        if not path.exists():
             raise RuntimeError(
-                f"No active M0 session found at {self._state_path}; call start() first."
+                f"No active M0 session found at {path}; call start() first."
             )
-        return _M0SessionState.model_validate_json(self._state_path.read_text(encoding="utf-8"))
+        return _M0SessionState.model_validate_json(path.read_text(encoding="utf-8"))
 
     async def start(
         self,
         query_raw: str,
         current_year: Optional[int] = None,
+        *,
+        on_step: Optional[Callable[[str], None]] = None,
     ) -> M0RunResult:
         """Execute M0-1 -> M0-2 -> M0-3 and pause at M0-4 HAG with the 5-card CalibrationPackage."""
+        if self.kb.t0.is_locked():
+            raise ImmutableHardCoreError("此项目的研究章程已经冻结。如需改变研究口径，请创建新项目。")
         m0_ctx = CallerContext(role=ModuleRole.M0)
+        if self.input_directory and self.input_directory.is_dir():
+            if on_step:
+                on_step("归档工作目录 inputs 中的 CSV 并核验 SHA-256")
+            self._mount_workspace_inputs(m0_ctx)
 
         # M0-1: Intent & Paradigm Scoping
+        if on_step:
+            on_step("解析研究问题与研究范式")
         intent = await self.scoper.decompose(m0_ctx, query_raw)
         slot_defaults = {s.slot_id: s.default_for_draft for s in intent.ambiguity_slots}
 
         # M0-2: 3-round Snowball Search + Q-LLM Quarantine -> T3
+        if on_step:
+            on_step("检索文献并提取证据")
         await self.retriever.run_snowball_search(
-            m0_ctx, self.kb, intent, current_year=current_year
+            m0_ctx, self.kb, intent, current_year=current_year, on_step=on_step
         )
 
         # M0-3: Four-Tier KB Draft Bootstrapping
+        if on_step:
+            on_step("构建知识库与候选研究路线")
         await self.bootstrapper.bootstrap(m0_ctx, self.kb, intent)
 
         t1_initial = self.kb.t1.replay(m0_ctx)
@@ -144,6 +174,8 @@ class M0ColdStartPipeline:
         self._save_state(state)
 
         # M0-4: Build 5-card CalibrationPackage & save markdown copy
+        if on_step:
+            on_step("整理研究边界与待确认事项")
         pkg = self.hag.build_calibration_package(
             ctx=m0_ctx,
             kb=self.kb,
@@ -162,12 +194,34 @@ class M0ColdStartPipeline:
             calibration_package=pkg,
         )
 
+    def _mount_workspace_inputs(self, ctx: CallerContext) -> None:
+        root = self.kb.project_dir
+        directory = safe_project_file(root, "inputs")
+        verified = {(e.original_filename, e.sha256): e for e in self.kb.vault.list_entries(ctx)}
+        for original in sorted(directory.glob("*.csv")):
+            source = safe_project_file(root, original.relative_to(root).as_posix())
+            if not source.is_file():
+                continue
+            with source.open("rb") as file:
+                digest = "sha256:" + hashlib.file_digest(file, "sha256").hexdigest()
+            entry = verified.get((source.name, digest))
+            if entry:
+                self.kb.vault.get_verified_path(ctx, entry.dataset_id)
+                continue
+            entry = self.kb.vault.mount_file(ctx, source, description=f"项目输入 inputs/{source.name}",
+                                             expected_sha256=digest)
+            self.kb.ledger.append(stream="M0_INPUTS", actor_role=ctx.role.value, event_type="INPUT_ARCHIVED",
+                                  payload={"path": f"inputs/{source.name}", "dataset_id": entry.dataset_id,
+                                           "sha256": entry.sha256, "row_count": entry.row_count})
+
     async def submit_human_feedback(
         self,
         patch: HumanRevisionPatch,
         current_year: Optional[int] = None,
     ) -> M0RunResult:
         """Handle human HAG decision: REVISE (Delta Search), APPROVE (Freeze v0), or STOP (Report)."""
+        if self.kb.t0.is_locked():
+            raise ImmutableHardCoreError("此项目的研究章程已经冻结，无法再次提交冷启动校准。")
         state = self._load_state()
         m0_ctx = CallerContext(role=ModuleRole.M0)
 
@@ -177,6 +231,7 @@ class M0ColdStartPipeline:
             kb=self.kb,
             patch=patch,
             slot_selections=state.current_slot_selections,
+            ambiguity_slots=state.intent.ambiguity_slots,
         )
         state.current_slot_selections = updated_slots
         state.applied_patches.append(patch)
@@ -185,9 +240,14 @@ class M0ColdStartPipeline:
         if patch.decision == HAGDecision.REVISE:
             state.revision_rounds += 1
             if patch.delta_search_queries:
-                await self.retriever.run_delta_search(
+                new_sources, _ = await self.retriever.run_delta_search(
                     m0_ctx, self.kb, patch.delta_search_queries, current_year=current_year
                 )
+                if new_sources:
+                    # Re-evaluate T2 open conflicts incrementally after delta search
+                    active_sources = self.kb.t3.list_sources(m0_ctx, include_banned=False)
+                    for conf in detect_literature_conflicts(active_sources, spread_threshold=0.15):
+                        self.kb.t2.add_open_conflict(m0_ctx, conf)
             self._save_state(state)
             pkg = self.hag.build_calibration_package(
                 ctx=m0_ctx,

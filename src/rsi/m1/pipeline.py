@@ -16,7 +16,7 @@ from rsi.m1.schemas import CandidateSubgraph, InquiryObjective, M1EntryReason, M
 from rsi.m1.stagnation import StagnationTracker
 from rsi.m1.subgraph_scorer import SubgraphTensionScorer
 from rsi.m1.t3_awakener import SparseT3Awakener
-from rsi.types import CallerContext, ModuleRole, ResearchParadigm
+from rsi.types import CallerContext, ModuleRole
 
 M1_STREAM = "M1_FRAMING"
 
@@ -31,32 +31,18 @@ def _derive_allowed_channels(
 ) -> List[str]:
     """Derive authorized M3-M4 empirical channels from locked T0 Charter minus infeasible ones."""
     infeasible = {c.strip() for c in infeasible_channels if c.strip()}
-    candidates: List[str] = []
-
-    if charter.attached_dataset_ids:
-        candidates.append("OFFLINE_DATA_QUERY")
-
-    for opd in charter.operational_definitions:
-        raw = opd.empirical_channel.upper()
-        if "OFFLINE" in raw or "自有" in opd.empirical_channel or "离线" in opd.empirical_channel:
+    confirmed = [choice.value for choice in charter.scope.calibrated_choices.values()
+                 if choice.purpose == "empirical_channel" and not choice.value.startswith("待")]
+    descriptions = confirmed or [d.empirical_channel for d in charter.operational_definitions]
+    candidates: List[str] = ["OFFLINE_DATA_QUERY"] if charter.attached_dataset_ids and not confirmed else []
+    for description in descriptions:
+        raw = description.upper()
+        if any(term in raw for term in ("OFFLINE_DATA_QUERY", "CSV", "自有", "离线", "已有", "既有", "上传", "观测数据", "行为数据", "公开数据", "检测器", "数据集")):
             candidates.append("OFFLINE_DATA_QUERY")
-        elif "DCE" in raw or "SURVEY" in raw or "问卷" in opd.empirical_channel:
-            candidates.append("SURVEY_DCE_DISPATCH")
-        elif "CODE" in raw or "SIM" in raw or "仿真" in opd.empirical_channel:
+        if any(term in raw for term in ("CODE_SIM_SANDBOX", "SIMULATION", "仿真", "模拟实验")):
             candidates.append("CODE_SIM_SANDBOX")
-        elif raw and raw != "待人类选择":
-            candidates.append(opd.empirical_channel)
-
-    # Paradigm-appropriate fallback channels if not explicitly excluded
-    if charter.research_paradigm == ResearchParadigm.EXPERIMENTAL_CAUSAL:
-        candidates.append("CODE_SIM_SANDBOX")
-    elif charter.research_paradigm in (
-        ResearchParadigm.OBSERVATIONAL_ATTRIBUTION,
-        ResearchParadigm.HYBRID_EMPIRICAL,
-    ):
-        candidates.extend(["OFFLINE_DATA_QUERY", "SURVEY_DCE_DISPATCH"])
-    elif charter.research_paradigm == ResearchParadigm.QUASI_EXPERIMENTAL:
-        candidates.append("OFFLINE_DATA_QUERY")
+        if any(term in raw for term in ("SURVEY_DCE_DISPATCH", "问卷", "新调研", "收集", "招募")):
+            candidates.append("SURVEY_DCE_DISPATCH")
 
     deduped: List[str] = []
     for ch in candidates:

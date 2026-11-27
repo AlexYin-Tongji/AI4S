@@ -23,7 +23,7 @@ from rsi.kb.models import (
     ParameterCluster,
     VariableNode,
 )
-from rsi.types import ActionKind, CallerContext, ModuleRole, PAGEndpoint, ResourceKind, VariableRole
+from rsi.types import ActionKind, CallerContext, EvidenceScope, ModuleRole, PAGEndpoint, ResourceKind, VariableRole
 
 T1_STREAM = "T1_ACE"
 
@@ -88,15 +88,28 @@ class T1GraphState:
 
 
 def _recompute_edge_view(edge: CausalEdgeRecord, force_m0_skeleton: bool = False) -> CausalEdgeRecord:
-    """Deterministically recompute rMAP posterior view & PAG projection from separated storage."""
+    """Deterministically recompute rMAP posterior view & PAG projection from separated storage.
+
+    Authority order: EMPIRICAL (emp_n > 0) > IN_SILICO (sim_n > 0) > LITERATURE_ONLY.
+    """
+    if not force_m0_skeleton and edge.emp_n > 0:
+        active_k, active_n = edge.emp_k, edge.emp_n
+        scope = EvidenceScope.EMPIRICAL
+    elif not force_m0_skeleton and edge.sim_n > 0:
+        active_k, active_n = edge.sim_k, edge.sim_n
+        scope = EvidenceScope.IN_SILICO
+    else:
+        active_k, active_n = 0.0, 0.0
+        scope = EvidenceScope.LITERATURE_ONLY
+
     rmap = RMAPBinaryEdgeState(
         alpha_lit=edge.alpha_lit,
         beta_lit=edge.beta_lit,
         w_vague=edge.w_vague,
         alpha_vague=edge.alpha_vague,
         beta_vague=edge.beta_vague,
-        emp_k=edge.emp_k,
-        emp_n=edge.emp_n,
+        emp_k=active_k,
+        emp_n=active_n,
     )
     post = rmap.compute_posterior()
     if force_m0_skeleton:
@@ -122,7 +135,7 @@ def _recompute_edge_view(edge: CausalEdgeRecord, force_m0_skeleton: bool = False
         opinion_u = post["opinion_u"]
         conflict_score = post["conflict_score"]
 
-    if edge.emp_n > 0 and not force_m0_skeleton:
+    if (edge.emp_n > 0 or edge.sim_n > 0) and not force_m0_skeleton:
         multi = MultinomialCausalOpinion(evidence_r=edge.causal_r_vec)
         projected = multi.project_to_pag_endpoint()
     else:
@@ -131,6 +144,7 @@ def _recompute_edge_view(edge: CausalEdgeRecord, force_m0_skeleton: bool = False
     return edge.model_copy(
         update={
             "pag_endpoint": projected,
+            "evidence_scope": scope,
             "opinion_b": round(opinion_b, 6),
             "opinion_d": round(opinion_d, 6),
             "opinion_u": round(opinion_u, 6),
@@ -183,11 +197,36 @@ def _apply_op_to_state(state: T1GraphState, op: ACEOperation, actor_role: str) -
                     state.edges[eid] = edge.model_copy(
                         update={"active": False, "valid_to": op.valid_from}
                     )
+            # Keep active ParameterClusters synchronized when a factor node is removed
+            for cid, cluster in list(state.clusters.items()):
+                if not cluster.active or nid not in cluster.factor_node_ids:
+                    continue
+                kept = [
+                    (fid, al, cnt)
+                    for fid, al, cnt in zip(cluster.factor_node_ids, cluster.alpha_lit, cluster.emp_counts)
+                    if fid != nid
+                ]
+                if len(kept) < 2:
+                    state.clusters[cid] = cluster.model_copy(update={"active": False})
+                else:
+                    updated_cluster = cluster.model_copy(
+                        update={
+                            "factor_node_ids": [k[0] for k in kept],
+                            "alpha_lit": [k[1] for k in kept],
+                            "emp_counts": [k[2] for k in kept],
+                        }
+                    )
+                    state.clusters[cid] = _recompute_cluster_view(updated_cluster)
 
     elif t == ACEOperationType.MERGE_NODES:
         source_ids: List[str] = list(p["source_node_ids"])
         new_node = VariableNode.model_validate(p["merged_node"])
-        new_node = new_node.model_copy(update={"merged_from": source_ids})
+        merged_aliases = list(dict.fromkeys([
+            *new_node.aliases,
+            *(state.nodes[sid].name for sid in source_ids if sid in state.nodes and state.nodes[sid].name),
+            *(alias for sid in source_ids if sid in state.nodes for alias in state.nodes[sid].aliases),
+        ]))
+        new_node = new_node.model_copy(update={"merged_from": source_ids, "aliases": merged_aliases})
         state.nodes[new_node.node_id] = new_node
 
         # Deactivate merged source nodes and re-wire incident edges cleanly
@@ -291,17 +330,27 @@ def _apply_op_to_state(state: T1GraphState, op: ACEOperation, actor_role: str) -
         k = float(p["k"])
         n = float(p["n"])
         grade_weight = float(p.get("grade_weight", 1.0))
+        scope = EvidenceScope(p.get("evidence_scope", EvidenceScope.EMPIRICAL.value))
         delta_r = p.get("causal_r_delta")
         new_r = edge.causal_r_vec
         if delta_r is not None:
             new_r = tuple(float(a) + float(b) for a, b in zip(edge.causal_r_vec, delta_r))  # type: ignore[assignment]
-        updated = edge.model_copy(
-            update={
-                "emp_k": edge.emp_k + k * grade_weight,
-                "emp_n": edge.emp_n + n * grade_weight,
-                "causal_r_vec": new_r,
-            }
-        )
+        if scope == EvidenceScope.IN_SILICO:
+            updated = edge.model_copy(
+                update={
+                    "sim_k": edge.sim_k + k * grade_weight,
+                    "sim_n": edge.sim_n + n * grade_weight,
+                    "causal_r_vec": new_r,
+                }
+            )
+        else:
+            updated = edge.model_copy(
+                update={
+                    "emp_k": edge.emp_k + k * grade_weight,
+                    "emp_n": edge.emp_n + n * grade_weight,
+                    "causal_r_vec": new_r,
+                }
+            )
         state.edges[eid] = _recompute_edge_view(updated, force_m0_skeleton=False)
 
     elif t == ACEOperationType.SPLIT_CONDITION:
@@ -341,7 +390,15 @@ def _apply_op_to_state(state: T1GraphState, op: ACEOperation, actor_role: str) -
         if len(delta_counts) != len(cluster.emp_counts):
             raise ValueError("emp_counts_delta length mismatch")
         new_counts = [a + b for a, b in zip(cluster.emp_counts, delta_counts)]
-        state.clusters[cid] = _recompute_cluster_view(cluster.model_copy(update={"emp_counts": new_counts}))
+        incoming_scope = EvidenceScope(p.get("evidence_scope", EvidenceScope.EMPIRICAL.value))
+        next_scope = (
+            EvidenceScope.EMPIRICAL
+            if cluster.evidence_scope == EvidenceScope.EMPIRICAL or incoming_scope == EvidenceScope.EMPIRICAL
+            else incoming_scope
+        )
+        state.clusters[cid] = _recompute_cluster_view(
+            cluster.model_copy(update={"emp_counts": new_counts, "evidence_scope": next_scope})
+        )
 
 
 class T1CausalGraphStore:

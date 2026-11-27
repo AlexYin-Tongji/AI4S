@@ -51,7 +51,7 @@ class CandidateSubgraph(BaseModel):
 
     subgraph_id: str
     title: str
-    kind: Literal["PARAMETER_CLUSTER", "CONFLICT_MODERATOR", "ANOMALY_SUBGRAPH", "CAUSAL_LOCAL"]
+    kind: Literal["PARAMETER_CLUSTER", "MECHANISM_CLUSTER", "CONFLICT_MODERATOR", "ANOMALY_SUBGRAPH", "CAUSAL_LOCAL"]
     node_ids: List[str]
     edge_ids: List[str] = Field(default_factory=list)
     target_cluster_id: Optional[str] = None

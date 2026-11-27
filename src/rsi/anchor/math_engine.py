@@ -438,6 +438,57 @@ def compute_relative_importance_hdi(
     return results
 
 
+def compute_ri_ranking_stability(
+    beta_samples: np.ndarray,
+    attr_ranges: np.ndarray,
+    top_k: int = 3,
+    rope_margin: float = 0.03,
+) -> Dict[str, object]:
+    """Compute posterior stability probability for Top-k factor ranking (Section 3.5 Track B).
+
+    Two adjacent factors whose posterior mean RI difference falls within ``rope_margin``
+    are treated as tied (practically equivalent importance), so swaps between them do not
+    penalize ranking stability.
+    """
+    part_worths = np.abs(beta_samples) * attr_ranges[None, :]
+    row_sums = np.sum(part_worths, axis=1, keepdims=True)
+    if np.any(row_sums <= 0):
+        raise ValueError("All part-worth rows must have strictly positive sum")
+    ri_samples = part_worths / row_sums
+    k_dim = ri_samples.shape[1]
+    eff_top = min(top_k, k_dim)
+
+    mean_ri = np.mean(ri_samples, axis=0)
+    modal_order = list(np.argsort(-mean_ri))
+    top_indices = modal_order[:eff_top]
+
+    # Identify pairs among top_k that are clearly separated beyond rope_margin
+    strict_pairs: List[Tuple[int, int]] = []
+    for pos in range(eff_top):
+        higher = top_indices[pos]
+        # Must beat next top factor if gap > rope_margin
+        for lower in modal_order[pos + 1 :]:
+            if float(mean_ri[higher] - mean_ri[lower]) > rope_margin:
+                strict_pairs.append((int(higher), int(lower)))
+
+    if not strict_pairs:
+        # All factors practically tied within ROPE -> rank stability satisfied as tie
+        prob = 1.0
+    else:
+        holds = np.ones(ri_samples.shape[0], dtype=bool)
+        for hi, lo in strict_pairs:
+            holds &= ri_samples[:, hi] > ri_samples[:, lo]
+        prob = float(np.mean(holds))
+
+    return {
+        "top_k": eff_top,
+        "modal_order": [int(i) for i in modal_order],
+        "rank_stability_prob": round(prob, 4),
+        "rank_stability_passed": prob >= 0.90,
+        "rope_margin": rope_margin,
+    }
+
+
 def decide_five_state_verdict(
     paradigm: Literal["STRUCTURAL_CAUSAL", "PROPORTION_ESTIMATION"],
     posterior_probs: Dict[str, float],
@@ -457,6 +508,8 @@ def decide_five_state_verdict(
     tau_rej: float = 10.0,
     eps: float = 0.05,
     target_ri_width: float = 0.06,
+    rank_stability_ok: bool = True,
+    iterations_remaining: Optional[int] = None,
 ) -> VerdictCode:
     """M5 Five-State Cognitive Verdict Machine (strict priority order, Section 3.5)."""
     # Priority 1: Paradigm Anomaly (prevents H0 from swallowing structured misfit)
@@ -490,11 +543,11 @@ def decide_five_state_verdict(
                 return VerdictCode.CONVERGED_SUPPORT
         elif paradigm == "PROPORTION_ESTIMATION":
             width_ok = max_ri_hdi_width is not None and max_ri_hdi_width <= target_ri_width
-            if bf_best_vs_null > tau_acc and ppc_ok and width_ok:
+            if bf_best_vs_null > tau_acc and ppc_ok and width_ok and rank_stability_ok:
                 return VerdictCode.CONVERGED_SUPPORT
 
-    # Priority 4: Budget Exhausted Partial Delivery
-    if budget_remaining < min_next_cost:
+    # Priority 4: Budget or Iteration Limit Exhausted Partial Delivery (prevents infinite loops)
+    if budget_remaining <= 0 or budget_remaining < min_next_cost or (iterations_remaining is not None and iterations_remaining <= 0):
         return VerdictCode.BUDGET_EXHAUSTED_PARTIAL
 
     # Priority 5: Inconclusive -> Continue to M3

@@ -18,7 +18,7 @@ from rsi.m1.schemas import (
     M1EntryReason,
     T3AwakeningReport,
 )
-from rsi.types import CallerContext, PAGEndpoint, ResearchParadigm, VariableRole
+from rsi.types import CallerContext, PAGEndpoint, VariableRole
 
 
 def _render_minimal_mermaid(
@@ -45,13 +45,9 @@ def _render_minimal_mermaid(
 
 
 def _select_convergence_track(
-    paradigm: ResearchParadigm,
     selected: CandidateSubgraph,
 ) -> ConvergenceTrack:
-    if (
-        selected.target_cluster_id is not None
-        or paradigm in (ResearchParadigm.OBSERVATIONAL_ATTRIBUTION, ResearchParadigm.HYBRID_EMPIRICAL)
-    ):
+    if selected.target_cluster_id is not None:
         return ConvergenceTrack.PROPORTION_ESTIMATION
     return ConvergenceTrack.STRUCTURAL_CAUSAL
 
@@ -102,12 +98,17 @@ class ProblemFramer:
 
         block = self.evolve_registry.get_latest(ctx, "m1.framer.system")
         system_prompt = block.content if block else M1_FRAMER_SYSTEM_PROMPT
+        calibrated = "\n".join(
+            f"- {choice.question} {choice.value}" for choice in charter.scope.calibrated_choices.values()
+        )
         user_prompt = (
             f"研究总目标（T0 Charter 锁定）：{charter.query_raw}\n"
             f"锁定研究范围：人群={charter.scope.population} | 场景={charter.scope.scenario} | 地域={charter.scope.region}\n"
+            f"人工确认的研究口径（优先于冷启动草案）：\n{calibrated or '此章程未单独记录槽位'}\n"
             f"研究范式：{charter.research_paradigm.value}\n"
             f"入口场景：{entry_reason.value}\n"
             f"确定性引擎已锁定的最高张力子图：{selected.subgraph_id}（{selected.title}）\n"
+            "面向研究者的问题、解释和科学假设使用节点的可读名称，只有引用字段填写节点标识。\n"
             f"张力分解：Priority={selected.tension.priority_score:.4f}, mean_u={selected.tension.mean_u:.2f}, "
             f"mean_conflict={selected.tension.mean_conflict:.2f}, has_anomaly={selected.tension.has_anomaly}, "
             f"n_stagnant={selected.tension.n_stagnant}\n"
@@ -165,7 +166,7 @@ class ProblemFramer:
             )
         else:
             human_data_request = HumanDataRequest(
-                reason="所有已授权实证通道均被 M4 标记为不可行（PROTOCOL_INFEASIBLE），无法自动继续。",
+                reason="当前章程的实证通道均不可执行，请补充与研究口径匹配的数据或通道。",
                 exhausted_channels=list(infeasible_channels),
                 requested_data_description=(
                     f"请为子问题“{selected.title}”补充可用原始数据（如 CSV/Parquet）或授权新的外部实证采集通道。"
@@ -178,7 +179,7 @@ class ProblemFramer:
                 *(m.strip() for m in draft.suspected_latent_moderators if m.strip()),
             }
         )
-        track = _select_convergence_track(charter.research_paradigm, selected)
+        track = _select_convergence_track(selected)
         precision_targets = (
             {"target_ri_hdi_width": 0.06, "alpha_anom": 0.01, "tau_acc": 10.0}
             if track == ConvergenceTrack.PROPORTION_ESTIMATION

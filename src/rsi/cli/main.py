@@ -8,6 +8,7 @@ from typing import List, Optional
 from uuid import uuid4
 
 import typer
+from fastapi import HTTPException
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -17,20 +18,22 @@ from rich.table import Table
 from rsi.config import RSISettings
 from rsi.kb.manager import KnowledgeBase
 from rsi.kb.models import VariableNode
-from rsi.m0.pipeline import M0ColdStartPipeline
+from rsi.limits import MAX_INNER_ITERATIONS, MIN_AGENT_ROUNDS, MIN_INNER_ITERATIONS
 from rsi.m0.schemas import (
     CalibrationPackage,
     HumanRevisionPatch,
+    M0RunResult,
     NodeMergeInstruction,
 )
 from rsi.m1 import CharterNotLockedError, M1EntryReason, M1ProblemFramingPipeline, M1RunRequest
-from rsi.m2 import M2HypothesisPipeline, M2RunRequest, MissingObjectiveError
-from rsi.m6 import M6EpochRequest, M6MetaEvolutionPipeline
-from rsi.orchestrator import InnerLoopConfig, InnerLoopOrchestrator
+from rsi.m2 import DuplicateHypothesisError, M2HypothesisPipeline, M2RunRequest, MissingObjectiveError, ReviewRequiredError, SandboxValidationError
+from rsi.m6 import BenchmarkEvidence, M6CampaignRequest, M6EpochRequest, M6MetaEvolutionPipeline
+from rsi.orchestrator import InnerLoopRunSummary
 from rsi.types import CallerContext, HAGDecision, ModuleRole, VariableRole
-from rsi.ui.demo_mock import build_demo_gateway_and_router
+from rsi.ui.settings_store import SettingsStore
+from rsi.ui.server import ResearchRunRequest, create_app
 
-app = typer.Typer(name="rsi", help="Scientific RSI: Four-Tier KB & Bi-Level Discovery CLI")
+app = typer.Typer(name="rsi", help="Scientific RSI: Four-Tier KB & Bi-Level Discovery CLI", pretty_exceptions_show_locals=False)
 m0_app = typer.Typer(help="M0 Cold-Start & Human Alignment Gate commands")
 m1_app = typer.Typer(help="M1 Problem Framing & Local Subgraph Activation commands")
 m2_app = typer.Typer(help="M2 Candidate Hypothesis Generation & Preregistration commands")
@@ -45,6 +48,29 @@ app.add_typer(m6_app, name="m6")
 app.add_typer(kb_app, name="kb")
 
 console = Console()
+
+
+def _runtime_settings() -> RSISettings:
+    env = RSISettings()
+    return SettingsStore(data_dir=env.data_dir, env_settings=env).to_runtime_rsi_settings()
+
+
+async def _research_result(service, **parameters) -> dict:
+    try:
+        run = await service.run_research(ResearchRunRequest(**parameters), local_dataset_paths=True)
+    except (HTTPException, ValueError, OSError) as exc:
+        console.print(str(exc.detail) if isinstance(exc, HTTPException) else str(exc), style="red", markup=False)
+        raise typer.Exit(code=1) from exc
+    console.print(f"运行记录 {run['run_id']}", markup=False)
+    if run.get("artifact_error"):
+        console.print(str(run["artifact_error"]), style="yellow", markup=False)
+    if run["status"] == "needs_revision":
+        console.print(f"候选待修订：{run['stop_reason']}", style="yellow", markup=False)
+        raise typer.Exit(code=0)
+    if run["status"] != "completed":
+        console.print(run["error"] or run["stop_reason"] or run["status"], style="red", markup=False)
+        raise typer.Exit(code=1)
+    return run["result"]
 
 
 def _render_calibration_package(pkg: CalibrationPackage) -> None:
@@ -154,14 +180,20 @@ def m0_start(
     query: str = typer.Argument(..., help="一句话开放科研需求"),
     project_id: Optional[str] = typer.Option(None, "--project", "-p", help="项目 ID"),
     non_interactive: bool = typer.Option(False, "--non-interactive", help="仅生成校准包并暂停"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", help="本次研究专用的绝对目录"),
 ) -> None:
     """Launch M0 Cold-Start from a one-sentence scientific question."""
+    asyncio.run(_run_m0(query, project_id, non_interactive, workspace))
+
+
+async def _run_m0(query: str, project_id: Optional[str], non_interactive: bool, workspace: Optional[Path] = None) -> None:
     settings = RSISettings()
+    service = create_app(settings.data_dir).state
     pid = project_id or f"proj_{uuid4().hex[:8]}"
-    pipeline = M0ColdStartPipeline.from_settings(settings, project_id=pid)
 
     console.print(f"[cyan]启动 M0 冷启动流水线[/cyan] · project_id=[bold]{pid}[/bold]")
-    result = asyncio.run(pipeline.start(query))
+    result = M0RunResult.model_validate(await _research_result(service, kind="m0", project_id=pid,
+                                                               query_raw=query, workspace_dir=workspace))
     _render_calibration_package(result.calibration_package)
 
     if non_interactive:
@@ -170,9 +202,29 @@ def m0_start(
         )
         return
 
+    await _review_m0(service, result)
+
+
+@m0_app.command("review")
+def m0_review(project_id: str = typer.Argument(..., help="继续待校准的项目")) -> None:
+    """Resume review of the saved calibration package."""
+    async def review():
+        service = create_app(RSISettings().data_dir).state
+        try:
+            result = M0RunResult.model_validate(await service.read_calibration(project_id))
+        except (HTTPException, ValueError, RuntimeError, OSError) as exc:
+            console.print(str(exc.detail) if isinstance(exc, HTTPException) else str(exc), style="red", markup=False)
+            raise typer.Exit(code=1) from exc
+        _render_calibration_package(result.calibration_package)
+        await _review_m0(service, result)
+    asyncio.run(review())
+
+
+async def _review_m0(service, result: M0RunResult) -> None:
     while result.status == "AWAITING_HAG":
         patch = _prompt_human_patch(result.calibration_package)
-        result = asyncio.run(pipeline.submit_human_feedback(patch))
+        result = M0RunResult.model_validate(await _research_result(service, kind="feedback",
+                                                                   project_id=result.project_id, patch=patch))
         if result.status == "AWAITING_HAG":
             _render_calibration_package(result.calibration_package)
 
@@ -202,12 +254,10 @@ def m1_frame(
         [], "--infeasible-channel", help="已不可行的实证通道（可重复传入）"
     ),
     top_k: int = typer.Option(4, "--top-k", min=3, max=5, help="T3 按需稀疏唤醒条数 (3-5)"),
-    demo: bool = typer.Option(False, "--demo", help="使用内置离线演示模型"),
 ) -> None:
     """Run Module 1 (Problem Framing) to score subgraphs, sparsely wake T3, and output InquiryObjective."""
-    settings = RSISettings()
-    llm = build_demo_gateway_and_router()[0] if demo else None
-    pipeline = M1ProblemFramingPipeline.from_settings(settings, project_id=project_id, llm=llm)
+    settings = _runtime_settings()
+    pipeline = M1ProblemFramingPipeline.from_settings(settings, project_id=project_id)
     try:
         obj = asyncio.run(
             pipeline.run(
@@ -260,17 +310,16 @@ def m2_propose(
     project_id: str = typer.Argument(..., help="已完成 M1 问题界定的项目 ID"),
     objective_id: Optional[str] = typer.Option(None, "--objective", "-o", help="指定 M1 Objective ID（默认最新）"),
     supersedes_id: Optional[str] = typer.Option(None, "--supersedes", help="显式指定替代的历史 HypothesisSet ID"),
-    demo: bool = typer.Option(False, "--demo", help="使用内置离线演示模型"),
+    revisions: int = typer.Option(MIN_INNER_ITERATIONS, "--revisions", min=MIN_AGENT_ROUNDS, max=50, help="候选修订次数上限"),
 ) -> None:
     """Run Module 2: generate competing hypotheses + H0, verify in prior sandbox, dedup, critique & lock SHA-256."""
-    settings = RSISettings()
-    llm = build_demo_gateway_and_router()[0] if demo else None
-    pipeline = M2HypothesisPipeline.from_settings(settings, project_id=project_id, llm=llm)
+    settings = _runtime_settings()
+    pipeline = M2HypothesisPipeline.from_settings(settings, project_id=project_id)
     try:
         pkg = asyncio.run(
-            pipeline.run(M2RunRequest(objective_id=objective_id, supersedes_id=supersedes_id))
+            pipeline.run(M2RunRequest(objective_id=objective_id, supersedes_id=supersedes_id, max_revision_rounds=revisions))
         )
-    except (CharterNotLockedError, MissingObjectiveError) as exc:
+    except (CharterNotLockedError, MissingObjectiveError, DuplicateHypothesisError, ReviewRequiredError, SandboxValidationError) as exc:
         console.print(f"[bold red]门控拦截：[/bold red]{exc}")
         raise typer.Exit(code=1)
 
@@ -305,14 +354,18 @@ def m2_propose(
 def loop_run(
     project_id: str = typer.Argument(..., help="已完成 M0 冻结的项目 ID"),
     budget: float = typer.Option(60.0, "--budget", "-b", help="初始实证预算"),
-    max_iter: int = typer.Option(3, "--max-iter", "-n", help="最大内环迭代次数"),
-    demo: bool = typer.Option(False, "--demo", help="使用内置离线演示模型"),
+    max_iter: int = typer.Option(MIN_INNER_ITERATIONS, "--max-iter", "-n", min=MIN_INNER_ITERATIONS, max=MAX_INNER_ITERATIONS, help="最大内环迭代次数"),
+    objective: Optional[str] = typer.Option(None, "--objective", help="沿用指定的 M1 目标及其待修订草案"),
+    hypotheses: Optional[str] = typer.Option(None, "--hypotheses", help="沿用指定的已审查假设集和实验记录"),
 ) -> None:
     """Execute closed M1 -> M2 -> M3 -> M4 -> M5 scientific discovery loop."""
     settings = RSISettings()
-    llm = build_demo_gateway_and_router()[0] if demo else None
-    orch = InnerLoopOrchestrator.from_settings(settings, project_id=project_id, llm=llm)
-    summary = asyncio.run(orch.run(InnerLoopConfig(initial_budget=budget, max_iterations=max_iter)))
+    if objective and hypotheses:
+        raise typer.BadParameter("请选择一个恢复位置：--objective 或 --hypotheses。")
+    service = create_app(settings.data_dir).state
+    summary = InnerLoopRunSummary.model_validate(asyncio.run(_research_result(
+        service, kind="inner_loop", project_id=project_id, initial_budget=budget, max_iterations=max_iter,
+        resume_objective_id=objective, resume_hypothesis_set_id=hypotheses)))
 
     tbl = Table(title=f"内环 M1–M5 执行轨迹 ({project_id})")
     tbl.add_column("轮次", justify="right")
@@ -333,18 +386,59 @@ def loop_run(
             f"{it.budget_after:.1f}",
         )
     console.print(tbl)
+    console.print(f"{summary.final_route.value} · {summary.stop_reason}", markup=False)
+    if summary.latest_telemetry and (folder := summary.latest_telemetry.metrics.get("experiment_directory")):
+        console.print(str(settings.project_dir(project_id) / folder), markup=False)
+
+
+@m6_app.command("campaign")
+def m6_campaign(
+    block_id: str = typer.Option("m0.scoper.system", "--block", help="要改进的模块提示块"),
+    max_epochs: int = typer.Option(MIN_AGENT_ROUNDS, "--max-epochs", min=MIN_AGENT_ROUNDS, help="外环最多轮数"),
+) -> None:
+    pipeline = M6MetaEvolutionPipeline.from_settings(_runtime_settings())
+    campaign = asyncio.run(pipeline.start_campaign(M6CampaignRequest(target_block_id=block_id, max_epochs=max_epochs)))
+    console.print(f"{campaign.campaign_id} · {campaign.status} · 已评测 {campaign.completed_epochs}/{campaign.max_epochs}")
+    if campaign.epochs:
+        pending = campaign.epochs[-1]
+        console.print(f"{pending.epoch_id} · 基线 {pending.baseline_hash} · 候选 {pending.candidate_hash}")
+
+
+@m6_app.command("advance")
+def m6_advance(
+    campaign_id: str = typer.Argument(...),
+    evidence: Optional[Path] = typer.Option(None, "--evidence", exists=True, dir_okay=False, help="本轮的独立双集评测报告 JSON"),
+) -> None:
+    pipeline = M6MetaEvolutionPipeline.from_settings(_runtime_settings())
+    measured = BenchmarkEvidence.model_validate_json(evidence.read_text(encoding="utf-8")) if evidence else None
+    campaign = asyncio.run(pipeline.advance_campaign(campaign_id, evidence=measured))
+    console.print(f"{campaign.campaign_id} · {campaign.status} · 已评测 {campaign.completed_epochs}/{campaign.max_epochs}")
+    if campaign.epochs:
+        pending = campaign.epochs[-1]
+        console.print(f"{pending.epoch_id} · 基线 {pending.baseline_hash} · 候选 {pending.candidate_hash}")
+
+
+@m6_app.command("stop")
+def m6_stop(campaign_id: str = typer.Argument(...)) -> None:
+    campaign = M6MetaEvolutionPipeline.from_settings(_runtime_settings()).stop_campaign(campaign_id)
+    console.print(f"{campaign.campaign_id} · {campaign.status}")
 
 
 @m6_app.command("evolve")
 def m6_evolve(
     block_id: str = typer.Option("m0.scoper.system", "--block", help="目标 # EVOLVE-BLOCK ID"),
-    demo: bool = typer.Option(False, "--demo", help="使用内置离线演示模型"),
 ) -> None:
     """Run one M6 outer-loop meta-evolution epoch (HGM clade + Dual-Set Non-Inferiority Gate)."""
-    settings = RSISettings()
-    llm = build_demo_gateway_and_router()[0] if demo else None
-    pipeline = M6MetaEvolutionPipeline.from_settings(settings, llm=llm)
+    settings = _runtime_settings()
+    pipeline = M6MetaEvolutionPipeline.from_settings(settings)
     res = asyncio.run(pipeline.run_epoch(M6EpochRequest(target_block_id=block_id)))
+    if res.gate_report is None:
+        console.print(Panel.fit(
+            f"候选版本 {res.candidate_node.node_id} 已登记，等待独立基准评测。\n"
+            f"评测轮次：{res.epoch_id}\n基线摘要：{res.baseline_hash}\n候选摘要：{res.candidate_hash}",
+            title=res.target_block_id,
+        ))
+        return
     console.print(
         Panel.fit(
             f"[bold cyan]M6 纪元进化完成 ({res.epoch_id})[/bold cyan]\n"
@@ -354,6 +448,20 @@ def m6_evolve(
             border_style="green" if res.promoted_to_registry else "red",
         )
     )
+
+
+@m6_app.command("evaluate")
+def m6_evaluate(
+    epoch_id: str = typer.Argument(..., help="已登记的 M6 候选轮次"),
+    evidence: Path = typer.Argument(..., exists=True, dir_okay=False, help="独立评测结果 JSON 文件"),
+) -> None:
+    """对已登记的候选版本应用独立评测得分。"""
+    try:
+        measured = BenchmarkEvidence.model_validate_json(evidence.read_text(encoding="utf-8"))
+        result = M6MetaEvolutionPipeline.from_settings(_runtime_settings()).evaluate_epoch(epoch_id, measured)
+    except (OSError, KeyError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    console.print(f"评测轮次 {result.epoch_id} · {result.status} · 评测记录 {result.evaluation_ref}")
 
 
 @kb_app.command("inspect")

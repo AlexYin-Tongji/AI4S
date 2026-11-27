@@ -36,11 +36,24 @@ async def test_llm_native_search_presets_and_parsing() -> None:
 
     # 1. DeepSeek native server tools preset
     mock_ds = MockLLMProvider(default_handler=lambda m, t: sample_json)
+    complete = mock_ds.complete
+    async def grounded_completion(**kwargs):
+        response = await complete(**kwargs)
+        response.raw_metadata = {"message_extra": {"server_tool_calls": [{"calls": [{
+            "status": "completed",
+            "sources": [{
+                "url": "https://doi.org/10.1016/j.apenergy.2025.00001", "title": "Retrieved EV Paper",
+                "snippet": "Retrieved source excerpt.", "published_at": "2025-02-01",
+            }],
+        }]}]}}
+        return response
+    mock_ds.complete = grounded_completion
     ds_search = LLMNativeSearchProvider(mock_ds, preset=SearchLLMPreset.DEEPSEEK_TOOLS)
     hits = await ds_search.search("EV charging selection", limit=3, round_num=1)
     assert len(hits) == 1
     assert hits[0].provider == "llm_native_search:deepseek_tools"
     assert hits[0].doi == "10.1016/j.apenergy.2025.00001"
+    assert hits[0].title == "Retrieved EV Paper"
     # Verify exact DeepSeek server tool declaration was sent
     sent_tools = mock_ds.call_history[0]["tools"]
     assert any(t["type"] == "deepseek_web_search" for t in sent_tools)

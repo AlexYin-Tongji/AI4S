@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from rsi.types import SearchLLMPreset
+from rsi.workspaces import ProjectCatalog
+
+DEFAULT_REVIEW_TIMEOUT_SECONDS = 240.0
+DEFAULT_REVIEW_MAX_TOKENS = 8192
 
 
 class RSISettings(BaseSettings):
@@ -22,21 +26,26 @@ class RSISettings(BaseSettings):
 
     # Storage & Verification
     data_dir: Path = Field(default=Path("data"))
-    online_citation_verify: bool = False
+    online_citation_verify: bool = True
 
     # Privileged LLM (P-LLM)
     pllm_api_key: str = ""
     pllm_base_url: str = "https://api.deepseek.com/v1"
-    pllm_model: str = "deepseek-chat"
+    pllm_model: str = "deepseek-flash"
     pllm_temperature: float = 0.2
-    pllm_timeout_seconds: float = 90.0
+    pllm_enable_thinking: bool = False
+    pllm_timeout_seconds: float = Field(default=90.0, gt=0, allow_inf_nan=False)
+    pllm_stream_timeout_seconds: float = Field(default=240.0, gt=0, allow_inf_nan=False)
+    pllm_structured_max_tokens: int = Field(default=8192, ge=1024, le=65536)
+    m2_review_timeout_seconds: float = Field(default=DEFAULT_REVIEW_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
+    m2_review_max_tokens: int = Field(default=DEFAULT_REVIEW_MAX_TOKENS, ge=256, le=65536)
 
     # Quarantined LLM (Q-LLM) - strictly tool-free extraction
     qllm_api_key: str = ""
     qllm_base_url: str = "https://api.deepseek.com/v1"
-    qllm_model: str = "deepseek-chat"
+    qllm_model: str = "deepseek-flash"
     qllm_temperature: float = 0.0
-    qllm_timeout_seconds: float = 90.0
+    qllm_timeout_seconds: float = Field(default=90.0, gt=0, allow_inf_nan=False)
 
     # External Search Providers
     openalex_email: str = ""
@@ -48,10 +57,10 @@ class RSISettings(BaseSettings):
     search_llm_preset: SearchLLMPreset = SearchLLMPreset.DEEPSEEK_TOOLS
     search_llm_api_key: str = ""
     search_llm_base_url: str = "https://api.deepseek.com"
-    search_llm_model: str = "deepseek-chat"
+    search_llm_model: str = "deepseek-flash"
     search_llm_extra_body_json: str = "{}"
     search_llm_tools_json: str = "[]"
-    search_llm_timeout_seconds: float = 120.0
+    search_llm_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
 
     # Mathematical Anchor Defaults (aligned with V2.0 spec)
     ess_max_single: float = 2.0
@@ -81,15 +90,26 @@ class RSISettings(BaseSettings):
         return raw
 
     def effective_qllm_api_key(self) -> str:
-        return self.qllm_api_key or self.pllm_api_key
+        return self.qllm_api_key or self._shared_key_for_endpoint(self.qllm_base_url)
 
     def effective_search_llm_api_key(self) -> str:
-        return self.search_llm_api_key or self.pllm_api_key
+        return self.search_llm_api_key or self._shared_key_for_endpoint(self.search_llm_base_url)
+
+    def _shared_key_for_endpoint(self, endpoint: str) -> str:
+        # Only the two official DeepSeek base URL spellings are interchangeable.
+        def canonical(url: str) -> str:
+            url = url.rstrip("/")
+            return "https://api.deepseek.com" if url == "https://api.deepseek.com/v1" else url
+
+        return self.pllm_api_key if canonical(endpoint) == canonical(self.pllm_base_url) else ""
 
     def project_dir(self, project_id: str) -> Path:
-        path = self.data_dir / "projects" / project_id
+        path = ProjectCatalog(self.data_dir).resolve(project_id)
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    def register_project(self, project_id: str, workspace_dir: Path | None = None) -> Path:
+        return ProjectCatalog(self.data_dir).register(project_id, workspace_dir)
 
     def project_db_path(self, project_id: str) -> Path:
         return self.project_dir(project_id) / "kb.sqlite3"

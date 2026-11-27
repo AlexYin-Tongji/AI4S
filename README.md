@@ -1,41 +1,51 @@
-# Scientific RSI（冷启动前置、双层双锚科研递归自进化框架 V2.0）
+# Scientific RSI 科研工作台
 
-基于 [科研RSI整体架构设计.md](科研RSI整体架构设计.md) 与 [科研RSI架构实现细节.md](科研RSI架构实现细节.md) 实现的全栈科研递归自进化框架（**冻结外部锚点 + 四层知识核心 T0–T3 + M0 冷启动 + 内环发现引擎 M1–M5 + 外环元进化 M6 + 本地 Web UI & CLI**）。
+从研究问题出发，锁定章程，提出竞争假设，比较实验设计，再根据观测或仿真结果给出解释。原始设计见 [整体架构](科研RSI整体架构设计.md) 和 [实现细节](科研RSI架构实现细节.md)。
 
-## 全栈模块一览
+## 启动
 
-| 层级 / 模块 | 源码位置 | 核心能力与安全红线 |
-| :--- | :--- | :--- |
-| **冻结外部锚点** | `src/rsi/anchor/` | 二项/5 态主观逻辑、PAG 投影、分离存储 rMAP 矩匹配、GRADE→ESS 封顶、DCE Laplace-Fisher EIG、五态判决机、CaMeL 权限矩阵（表七）、DOI/arXiv 核验、只读私数卷与防篡改 SHA-256 哈希链账本 |
-| **双通道 LLM 网关** | `src/rsi/llm/` | `P-LLM` 与 `Q-LLM`（物理锁 `tools=None`）严格隔离，兼容 DeepSeek / Qwen / OpenAI / Ollama |
-| **四层知识核心 T0–T3** | `src/rsi/kb/` | T0 硬核与不可变 Charter · T1 ACE 事件溯源与双时态回放 · T2 冲突/预注册演化链 · T3 **HippoRAG-2** PPR ($\alpha=0.5$) + BM25 稀疏召回 |
-| **M0 冷启动与 HAG** | `src/rsi/m0/` | 意图解构与歧义槽位 · 三轮雪球检索 + Delta Search（含 **OpenAlex / arXiv / Tavily / DeepSeek·Qwen 原生联网搜索**）· 5 张校准卡门控（`APPROVE / REVISE / STOP`）· `M0_Alignment_Diff` 沉淀 |
-| **M1 界定问题** | `src/rsi/m1/` | Charter 锁定硬门控 · 确定性局部子图提取与 $\text{Priority}(g)$ 停滞衰减排序 · 按需稀疏唤醒 3–5 条 T3 证据 · 防幻觉校验与 `T0_REVIEW_ALERT` |
-| **M2 提出候选与预注册** | `src/rsi/m2/` | 独立正权重 $H_0$ + $\ge 2$ 互斥机理 · 无网无数据 AST/子进程先验自检沙盒 · 语义余弦 + 探针 JS 散度去重 · 洁净上下文匿名反方审查 · T2 SHA-256 不可变预注册 |
-| **M3 双轨 BOED 选优** | `src/rsi/m3/` | 离散模型辨识 EIG + 连续参数/DCE Laplace-Fisher EIG + 成本归一化效用 $U(\xi)$ 确定性选优 |
-| **M4 隔离实证执行** | `src/rsi/m4/` | `OFFLINE_DATA_QUERY` / `SURVEY_DCE_DISPATCH` / `CODE_SIM_SANDBOX` 80/20 留出折 MNL/Mixed Logit 拟合 + RI 95% HDI + 宿主管控层直写签名遥测 |
-| **M5 独立审计与精炼** | `src/rsi/m5/` | 0% 未签名日志硬拦截 · 独立单主张零历史盲审 · 五态认知判决机（`1 / -1 / 0 / 2 / 3`）· ACE 原子写入 T1 |
-| **内环编排器** | `src/rsi/orchestrator/` | 自动串联 **M1 → M2 → M3 → M4 → M5** 状态路由与预算控制 |
-| **M6 外环元进化** | `src/rsi/m6/` | HGM 支系元生产力（CMP + UCB - 新颖性惩罚）选父 · 配对 Bootstrap 双集零退化门控（$\mathcal{D}_{\text{in}}$ 正向修复 + $\mathcal{D}_{\text{out}}$ 零退化 + 100% 安全一票否决）· 唯一可写 `# EVOLVE-BLOCK` |
-| **本地 Web UI & CLI** | `src/rsi/ui/`, `src/rsi/cli/` | 仿 DeepSeek Harness（dsh）端点池 + 3 角色模型路由配置 · M0 5 卡校准 · M1/M2/M3–M5/M6 与知识库全流程可视化工作台 |
-
-## 快速开始
+Windows 可双击项目根目录的 `start-rsi.cmd`。也可在项目目录执行以下命令，工作台默认在 `http://127.0.0.1:8080` 打开。首次安装需要 Python 3.11 或更高版本以及 uv。
 
 ```powershell
-# 1. 安装依赖（Python >= 3.11 + uv）
 uv sync --extra dev
-
-# 2. 启动本地图形化 Web UI（可视化配置大模型 + 全流程 M0–M6 工作台，内置免 Key 充电桩演示模式）
 uv run rsi ui
-
-# 3. 运行全量单元测试与端到端集成测试
-uv run pytest -v
-
-# 4. CLI 快捷命令示例
-uv run rsi m0 start "我想研究影响新能源车主选择充电桩的原因有哪些，占比是多少。"
-uv run rsi m1 frame <project_id> --demo
-uv run rsi m2 propose <project_id> --demo
-uv run rsi loop run <project_id> --demo
-uv run rsi m6 evolve --block m0.scoper.system --demo
-uv run rsi kb inspect <project_id>
 ```
+
+## 完成一项研究
+
+1. 在设置中配置生成模型、隔离抽取模型和检索来源，保存并测试连接。命令行与网页使用同一套已保存的模型配置。
+2. 新建研究并输入问题，可填写运行工作台这台机器上的绝对目录。新目录或含已有科研资料的普通目录均可使用。需要随课题导入的 CSV 放在该目录的 `inputs/` 下，系统保留原文件并登记一份带指纹的副本。已有 RSI 项目从左侧项目列表进入。M0 检索文献、整理变量与实验通道，生成校准卡供确认。
+3. 进入研究工作台启动内环。可以在运行中查看已完成的阶段，刷新页面或重新打开项目后仍可查看。服务中断或模型调用失败时，记录保存出错阶段和之前的产物。已冻结的 M1 目标、已审查通过的 M2 候选可作为继续执行的起点。
+4. 在候选中查看基线、竞争机理、先验、可证伪预测及审查意见。M2 保留原草案、审查记录与 M1 调节变量，每次启动默认最多修订 10 次。用尽修订次数后，可继续同一研究目标。
+5. 在实验中查看方案、信息增益、成本和排序。运行记录显示实验代码、输入、结果和 M5 解释。M5 遇到证据不足会把已测结果交回设计环节。每次内环可设置 10–50 轮，默认 10 轮。证据达到收敛条件、预算不足或确需复核研究章程时会给出具体原因。
+
+候选初审登记影响核心检验的问题；后续逐项核对修补结果。局部修订保留其他候选的程序与证伪规则，共用实验条件改变时复核相关影响。在研究记录中可以看到已保存的草案数、退修次数以及当前正在执行的步骤。审核中断后，选择“继续审核候选”可从最近一次保存的版本恢复。模型高级设置中的候选审核总时限默认 240 秒，覆盖整次审核及格式修复。
+
+## 数据与实验
+
+| 执行通道 | 当前可用输入与产出 |
+| --- | --- |
+| 计算实验 | Agent 可以为研究问题编写多文件 Python 数值程序或状态更新方程，指定基线、干预条件、指标、重复种子和已挂载数据列。执行器支持受限的数值 Python。多文件实验可用自定义函数、条件、循环、数值列表和项目内辅助模块。在运行目录按 README 重算结果。 |
+| 模型预测比较 | 专门检查预注册模型的可区分性时，按同一设计矩阵运行各模型。仿真与计算实验的结论限于所执行的模型和条件。 |
+| 查找公开数据 | 研究需要观测且章程允许时，Agent 在 Zenodo、Harvard Dataverse 查找原始 CSV，核对来源、开放许可、字段和适用范围，下载后保存记录链接、列映射和文件指纹。检索无匹配或目录不可达，会在记录中说明。 |
+| 已有观测数据 | 计算程序可读取签名 CSV 中指定的数值列。离散选择的留出检验另有专用执行器：一行一个备选项，至少 40 个选择任务，任务内备选项数一致且仅一项被选中。提供 `choice_set_id`、`chosen` 和数值属性列。重复受访者应提供 `respondent_id` 以便独立划分留出集。 |
+| 问卷采集 | 尚未接入外部问卷发放服务，可将实际回收的选择数据上传后执行观测验证。 |
+
+项目目录内的 `kb.sqlite3` 保存章程、图谱、预注册及审计记录。`models/` 保存候选模型，`vault/` 保存数据，`experiments/` 按协议和执行批次保存源码、输入与产物，工作台运行记录在 `runs/`。原有课题继续使用原目录。M6 外环探索默认最多 5 轮，可设置更高上限。每轮等待与基线及候选版本匹配的独立双集评测，应用报告后继续。
+
+探针可表示两种样本空间。比较同一选择集中的互斥选项时，各选项概率之和为 1。估计不同市场条件下的合作概率时，使用 `conditional_binary`，每行情境分别输出合作概率，保留各自对应的未合作概率。既有预注册沿用签署时的定义。
+
+## 命令行与验证
+
+```powershell
+uv run rsi m0 start "驾驶员反应时间的离散度如何影响交通流稳定性？" --workspace "D:\Research\TrafficWaves" --non-interactive
+uv run rsi m0 review <project_id>
+uv run rsi loop run <project_id> --max-iter 10
+uv run rsi loop run <project_id> --objective <objective_id> --max-iter 10
+uv run rsi kb inspect <project_id>
+uv run rsi m6 campaign --max-epochs 5
+uv run rsi m6 advance <campaign_id> --evidence benchmark.json
+uv run pytest -q
+```
+
+未指定目录时，研究文件位于 `data/projects/<project_id>/`。模型配置与跨项目索引位于 `data/`。回归测试在独立数据目录中运行。

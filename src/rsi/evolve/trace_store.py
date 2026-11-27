@@ -10,6 +10,7 @@ from typing import Any, Dict, List
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+from rsi.workspaces import safe_project_file, write_json_file
 
 
 class VariableMergeRecord(BaseModel):
@@ -36,11 +37,30 @@ class M0AlignmentDiff(BaseModel):
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
-class MetaTraceStore:
-    """SQLite store for meta-learning feedback signals consumed by M6 at epoch boundaries."""
+class InnerLoopDiagnosticTrace(BaseModel):
+    """Sanitized M5 cross-round diagnostic & calibration trace consumed by M6 at epoch boundaries."""
 
-    def __init__(self, db_path: Path) -> None:
+    trace_id: str = Field(default_factory=lambda: f"m5tr_{uuid4().hex[:12]}")
+    project_id: str
+    audit_id: str
+    hypothesis_set_id: str
+    verdict: str
+    next_route: str
+    realized_kl_bits: float = 0.0
+    max_bf_conflict_rmap: float = 1.0
+    blind_audit_passed: bool = True
+    unsupported_or_contradicted_claims: int = 0
+    anomaly_recorded: bool = False
+    ace_ops_applied: int = 0
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+class MetaTraceStore:
+    """SQLite store for meta-learning feedback signals (M0_Alignment_Diff & M5 diagnostic traces) consumed by M6."""
+
+    def __init__(self, db_path: Path, project_dir: Path | None = None) -> None:
         self.db_path = db_path
+        self.project_dir = project_dir
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
@@ -52,7 +72,7 @@ class MetaTraceStore:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
-            conn.execute(
+            conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS m0_alignment_diffs (
                     diff_id TEXT PRIMARY KEY,
@@ -61,7 +81,14 @@ class MetaTraceStore:
                     alignment_f1 REAL NOT NULL,
                     payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
-                )
+                );
+                CREATE TABLE IF NOT EXISTS m5_diagnostic_traces (
+                    trace_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -82,6 +109,8 @@ class MetaTraceStore:
                     diff.created_at,
                 ),
             )
+        if self.project_dir:
+            write_json_file(safe_project_file(self.project_dir, f"traces/{diff.diff_id}.json"), diff.model_dump(mode="json"))
         return diff
 
     def list_m0_diffs(self, project_id: str | None = None) -> List[M0AlignmentDiff]:
@@ -96,3 +125,36 @@ class MetaTraceStore:
                     "SELECT payload_json FROM m0_alignment_diffs ORDER BY created_at ASC"
                 ).fetchall()
         return [M0AlignmentDiff.model_validate_json(r["payload_json"]) for r in rows]
+
+    def save_m5_trace(self, trace: InnerLoopDiagnosticTrace) -> InnerLoopDiagnosticTrace:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO m5_diagnostic_traces (
+                    trace_id, project_id, verdict, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    trace.trace_id,
+                    trace.project_id,
+                    trace.verdict,
+                    trace.model_dump_json(),
+                    trace.created_at,
+                ),
+            )
+        if self.project_dir:
+            write_json_file(safe_project_file(self.project_dir, f"traces/{trace.trace_id}.json"), trace.model_dump(mode="json"))
+        return trace
+
+    def list_m5_traces(self, project_id: str | None = None) -> List[InnerLoopDiagnosticTrace]:
+        with self._connect() as conn:
+            if project_id:
+                rows = conn.execute(
+                    "SELECT payload_json FROM m5_diagnostic_traces WHERE project_id = ? ORDER BY created_at ASC",
+                    (project_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM m5_diagnostic_traces ORDER BY created_at ASC"
+                ).fetchall()
+        return [InnerLoopDiagnosticTrace.model_validate_json(r["payload_json"]) for r in rows]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from rsi.anchor.citation_verifier import CitationVerifier
+
 import json
 from pathlib import Path
 from typing import Sequence
@@ -21,7 +23,7 @@ from rsi.m1 import (
     M1RunRequest,
 )
 from rsi.types import CallerContext, HAGDecision, ModuleRole
-from rsi.ui.demo_mock import build_demo_gateway_and_router
+from rsi_test_support import build_demo_gateway_and_router
 from rsi.ui.server import create_app
 
 
@@ -35,7 +37,7 @@ async def test_m1_charter_gate_and_full_lifecycle_ev_charging(tmp_path: Path) ->
     traces = MetaTraceStore(evolve_db)
 
     # 1. Start M0 (still DRAFT_PENDING_HUMAN) -> M1 MUST be blocked by CharterNotLockedError
-    m0 = M0ColdStartPipeline(kb=kb, llm=gw, search_router=router, evolve_registry=registry, trace_store=traces)
+    m0 = M0ColdStartPipeline(citation_verifier=CitationVerifier(online=False), kb=kb, llm=gw, search_router=router, evolve_registry=registry, trace_store=traces)
     await m0.start("我想研究影响新能源车主选择充电桩的原因有哪些，占比是多少。", current_year=2026)
 
     m1 = M1ProblemFramingPipeline(kb=kb, llm=gw, evolve_registry=registry, anomaly_alert_threshold=3)
@@ -120,7 +122,7 @@ async def test_m1_framer_blocks_llm_hallucinated_node_ids(tmp_path: Path) -> Non
     registry = EvolveBlockRegistry(evolve_db)
     traces = MetaTraceStore(evolve_db)
 
-    m0 = M0ColdStartPipeline(kb=kb, llm=gw_demo, search_router=router, evolve_registry=registry, trace_store=traces)
+    m0 = M0ColdStartPipeline(citation_verifier=CitationVerifier(online=False), kb=kb, llm=gw_demo, search_router=router, evolve_registry=registry, trace_store=traces)
     await m0.start("影响新能源车主选择充电桩的原因有哪些？", current_year=2026)
     await m0.submit_human_feedback(HumanRevisionPatch(decision=HAGDecision.APPROVE), current_year=2026)
 
@@ -149,14 +151,14 @@ async def test_m1_framer_blocks_llm_hallucinated_node_ids(tmp_path: Path) -> Non
     assert obj.recommended_channel in obj.allowed_empirical_channels
 
 
-def test_web_ui_m1_endpoints(tmp_path: Path) -> None:
+def test_web_ui_m1_endpoints(tmp_path: Path, formal_api) -> None:
     app = create_app(data_dir=tmp_path)
     client = TestClient(app)
 
     # Start M0 demo -> before APPROVE, M1 preview reports charter_locked=False & frame returns 409
     r_start = client.post(
         "/api/m0/start",
-        json={"query_raw": "影响新能源车主选择充电桩的原因及占比", "project_id": "proj_ui_m1", "demo_mode": True},
+        json={"query_raw": "影响新能源车主选择充电桩的原因及占比", "project_id": "proj_ui_m1"},
     )
     assert r_start.status_code == 200
 
@@ -164,13 +166,13 @@ def test_web_ui_m1_endpoints(tmp_path: Path) -> None:
     assert r_prev_locked.status_code == 200
     assert r_prev_locked.json()["charter_locked"] is False
 
-    r_frame_blocked = client.post("/api/projects/proj_ui_m1/m1/frame", json={"demo_mode": True})
+    r_frame_blocked = client.post("/api/projects/proj_ui_m1/m1/frame", json={})
     assert r_frame_blocked.status_code == 409
 
     # Approve M0 -> M1 unlocks and frames InquiryObjective cleanly
     r_app = client.post(
         "/api/projects/proj_ui_m1/m0/feedback",
-        json={"demo_mode": True, "patch": {"decision": "APPROVE"}},
+        json={"patch": {"decision": "APPROVE"}},
     )
     assert r_app.status_code == 200
 
@@ -181,7 +183,7 @@ def test_web_ui_m1_endpoints(tmp_path: Path) -> None:
 
     r_frame = client.post(
         "/api/projects/proj_ui_m1/m1/frame",
-        json={"entry_reason": "NORMAL_ADVANCE", "t3_top_k": 4, "demo_mode": True},
+        json={"entry_reason": "NORMAL_ADVANCE", "t3_top_k": 4},
     )
     assert r_frame.status_code == 200
     obj = r_frame.json()["objective"]

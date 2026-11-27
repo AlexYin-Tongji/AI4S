@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -16,6 +18,12 @@ from rsi.config import RSISettings
 from rsi.llm.providers import LLMMessage, LLMProvider, OpenAICompatibleProvider, extract_json_object
 from rsi.m0.schemas import RawSearchHit
 from rsi.types import SearchLLMPreset
+
+logger = logging.getLogger(__name__)
+
+
+class SearchUnavailableError(RuntimeError):
+    """No search service could finish the query."""
 
 
 class SearchProvider(ABC):
@@ -54,8 +62,8 @@ class OpenAlexSearchProvider(SearchProvider):
                 resp = await client.get("https://api.openalex.org/works", params=params)
                 resp.raise_for_status()
                 data = resp.json()
-        except httpx.HTTPError:
-            return []
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"OpenAlex 请求失败（{type(exc).__name__}）") from exc
 
         hits: List[RawSearchHit] = []
         for item in data.get("results", []):
@@ -78,7 +86,7 @@ class OpenAlexSearchProvider(SearchProvider):
                 if isinstance((item.get("primary_location") or {}).get("source"), dict)
                 else ""
             )
-            year = int(item.get("publication_year") or 2025)
+            year = item.get("publication_year")
             hits.append(
                 RawSearchHit(
                     provider=self.name,
@@ -115,14 +123,14 @@ class ArxivSearchProvider(SearchProvider):
                 resp = await client.get("https://export.arxiv.org/api/query", params=params)
                 resp.raise_for_status()
                 xml_text = resp.text
-        except httpx.HTTPError:
-            return []
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"arXiv 请求失败（{type(exc).__name__}）") from exc
 
         ns = {"atom": "http://www.w3.org/2005/Atom"}
         try:
             root = ET.fromstring(xml_text)
-        except ET.ParseError:
-            return []
+        except ET.ParseError as exc:
+            raise RuntimeError("arXiv 返回的检索结果无法解析") from exc
 
         hits: List[RawSearchHit] = []
         for entry in root.findall("atom:entry", ns):
@@ -138,7 +146,7 @@ class ArxivSearchProvider(SearchProvider):
             arxiv_id = None
             if url and "/abs/" in url:
                 arxiv_id = url.split("/abs/")[-1].strip()
-            year = int((pub_el.text or "2025")[:4]) if pub_el is not None else 2025
+            year = int(pub_el.text[:4]) if pub_el is not None and pub_el.text else None
             authors = [
                 (a.find("atom:name", ns).text or "").strip()
                 for a in entry.findall("atom:author", ns)[:5]
@@ -186,8 +194,8 @@ class TavilySearchProvider(SearchProvider):
                 )
                 resp.raise_for_status()
                 data = resp.json()
-        except httpx.HTTPError:
-            return []
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Tavily 请求失败（{type(exc).__name__}）") from exc
 
         hits: List[RawSearchHit] = []
         for item in data.get("results", []):
@@ -199,7 +207,7 @@ class TavilySearchProvider(SearchProvider):
                 RawSearchHit(
                     provider=self.name,
                     title=title,
-                    pub_year=2025,
+                    pub_year=None,
                     venue="Web/Report",
                     url=item.get("url"),
                     raw_text=f"Title: {title}\nURL: {item.get('url')}\nSnippet: {content}",
@@ -279,15 +287,34 @@ class LLMNativeSearchProvider(SearchProvider):
                 content=f"Query: {query}\nMax results N={limit}. Return ONLY a JSON array.",
             ),
         ]
-        try:
-            resp = await self._provider.complete(
-                messages=messages,
-                temperature=0.0,
-                json_mode=False,
-                tools=tools,
-                extra_body=extra_body,
-                call_tag=f"llm_native_search_r{round_num}",
-            )
+        resp = await self._provider.complete(
+            messages=messages,
+            temperature=0.0,
+            json_mode=False,
+            tools=tools,
+            extra_body=extra_body,
+            call_tag=f"llm_native_search_r{round_num}",
+        )
+        if self.preset == SearchLLMPreset.DEEPSEEK_TOOLS:
+            steps = resp.raw_metadata.get("message_extra", {}).get("server_tool_calls", [])
+            # Sources come from the remote retrieval tool, independent of model-written citations.
+            calls = [call for step in steps for call in step.get("calls", [])]
+            completed = [call for call in calls if call.get("status") == "completed"]
+            if not completed:
+                raise RuntimeError("DeepSeek 未返回已完成的联网检索记录")
+            items = []
+            for call in completed:
+                for src in call.get("sources") or []:
+                    date = re.match(r"(\d{4})", src.get("published_at") or "")
+                    if not src.get("url"):
+                        continue
+                    link = urlsplit(src["url"])
+                    items.append({
+                        "url": src["url"], "title": src.get("title"), "snippet": src.get("snippet"),
+                        "venue": src.get("site_name"), "pub_year": int(date.group(1)) if date else None,
+                        "doi": unquote(link.path.lstrip("/")) if link.hostname == "doi.org" else None,
+                    })
+        else:
             parsed = json.loads(extract_json_object(resp.content))
             if isinstance(parsed, dict):
                 items = parsed.get("results") or parsed.get("items") or [parsed]
@@ -295,19 +322,17 @@ class LLMNativeSearchProvider(SearchProvider):
                 items = parsed
             else:
                 items = []
-        except Exception:
-            return []
 
         hits: List[RawSearchHit] = []
         for item in items[:limit]:
             if not isinstance(item, dict) or not item.get("title"):
                 continue
             title = str(item["title"])
-            year_raw = item.get("pub_year") or 2025
+            year_raw = item.get("pub_year")
             try:
                 pub_year = int(year_raw)
             except (TypeError, ValueError):
-                pub_year = 2025
+                pub_year = None
             snippet = str(item.get("snippet") or item.get("summary") or "")
             hits.append(
                 RawSearchHit(
@@ -394,7 +419,7 @@ class CompositeSearchRouter:
         ]
         if settings.tavily_api_key:
             providers.append(TavilySearchProvider(api_key=settings.tavily_api_key))
-        if settings.search_llm_enabled and settings.effective_search_llm_api_key():
+        if settings.search_llm_enabled:
             llm_prov = OpenAICompatibleProvider(
                 api_key=settings.effective_search_llm_api_key(),
                 base_url=settings.search_llm_base_url,
@@ -417,9 +442,14 @@ class CompositeSearchRouter:
 
         seen_keys: set[str] = set()
         merged: List[RawSearchHit] = []
-        for batch in results:
+        failures = []
+        for provider, batch in zip(self.providers, results):
             if isinstance(batch, Exception):
+                failures.append(f"{provider.name}（{type(batch).__name__}）")
+                logger.warning("%s search failed (%s)", provider.name, type(batch).__name__)
                 continue
+            if isinstance(batch, BaseException):
+                raise batch
             for hit in batch:
                 dedup_key = (
                     f"doi:{hit.doi.lower()}"
@@ -434,4 +464,6 @@ class CompositeSearchRouter:
                     continue
                 seen_keys.add(dedup_key)
                 merged.append(hit)
+        if len(failures) == len(self.providers):
+            raise SearchUnavailableError("文献检索服务均不可用：" + "、".join(failures))
         return merged

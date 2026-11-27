@@ -1,1461 +1,2542 @@
-/* Scientific RSI Local Web Workbench */
+/* Scientific RSI V2.0 — Interactive Knowledge Base & Research Studio */
+(() => {
+  "use strict";
 
-let appState = {
-  settings: null,
-  projects: [],
-  currentProjectId: null,
-  currentM0: null,
-  pendingMergeIds: new Set(),
-  pendingRemoveIds: new Set(),
-  pendingBanIds: new Set(),
-  pendingAddVars: [],
-  pendingMerges: [],
-};
+  // ==================== GLOBAL STATE ====================
+  const state = {
+    view: "welcome", // welcome | kb | hag | discovery | system
+    kbTab: "t1", // t1 | t0 | t2 | t3
+    sysTab: "models", // models | m6
+    drawerTab: "copilot", // copilot | inspector
+    projects: [],
+    currentProjectId: null,
+    kbData: null,
+    m0Data: null,
+    m6Data: null,
+    settingsData: null,
+    roleDescriptions: [],
+    frozenAnchorSummary: "",
+    // Interactive T1 graph state
+    graphPositions: {},
+    graphZoom: 1.0,
+    selectedElement: null, // { type: 'node' | 'edge', id: string }
+    // T3 filters & search
+    t3GradeFilter: "ALL",
+    t3RecallHits: null,
+    t3HighlightId: null,
+    // HAG staged edits
+    hagDraft: {
+      selectedSlots: {},
+      addVariables: [],
+      removeVariableIds: [],
+      mergeInstructions: [],
+      banSourceIds: [],
+    },
+    // Copilot chat history per project
+    chatByProject: {},
+  };
 
-if (window.mermaid) {
-  window.mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "loose" });
-}
-
-function toast(msg, isError = false) {
-  const el = document.getElementById("toast");
-  el.textContent = msg;
-  el.style.borderColor = isError ? "#f87171" : "#38bdf8";
-  el.style.display = "block";
-  clearTimeout(el._timer);
-  el._timer = setTimeout(() => { el.style.display = "none"; }, 4200);
-}
-
-function escapeHtml(s) {
-  return String(s ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
-
-async function apiJson(url, options = {}) {
-  const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-    ...options,
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    throw new Error(data.detail || data.error || `HTTP ${resp.status}`);
+  // ==================== UTILITIES ====================
+  function $(id) {
+    return document.getElementById(id);
   }
-  return data;
-}
 
-// ============================================================
-// Navigation Tabs
-// ============================================================
-document.querySelectorAll(".tab-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    switchTab(btn.dataset.tab);
-  });
-});
-
-function switchTab(tabName) {
-  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
-  document.querySelectorAll(".panel-view").forEach((v) => v.classList.toggle("active", v.id === `tab-${tabName}`));
-  if (tabName === "kb" && appState.currentProjectId) {
-    loadKBInspector(appState.currentProjectId);
+  function escapeHtml(str) {
+    if (str === null || str === undefined) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
-  if (tabName === "m1" && appState.currentProjectId) {
-    loadM1Workbench(appState.currentProjectId);
-  }
-  if (tabName === "m2" && appState.currentProjectId) {
-    loadM2Workbench(appState.currentProjectId);
-  }
-  if (tabName === "loop" && appState.currentProjectId) {
-    loadInnerLoopWorkbench(appState.currentProjectId);
-  }
-  if (tabName === "m6") {
-    loadM6Workbench();
-  }
-}
 
-// ============================================================
-// TAB 1: Settings (DeepSeek-Harness-style Provider Pool + Role Routing)
-// ============================================================
-async function loadSettings() {
-  const data = await apiJson("/api/settings");
-  appState.settings = data.settings;
-
-  // Render role explanation cards
-  const descGrid = document.getElementById("role-descriptions-grid");
-  descGrid.innerHTML = data.role_descriptions
-    .map(
-      (r) => `
-      <div class="role-info-card">
-        <h4><span>${escapeHtml(r.title)}</span><span class="badge badge-blue">${escapeHtml(r.badge)}</span></h4>
-        <p><strong>职责：</strong>${escapeHtml(r.purpose)}</p>
-        <p><strong>安全边界：</strong>${escapeHtml(r.security_boundary)}</p>
-        <p><strong>推荐配置：</strong>${escapeHtml(r.recommendation)}</p>
-      </div>`
-    )
-    .join("");
-  document.getElementById("frozen-anchor-banner").textContent = "🔒 " + data.frozen_anchor_summary;
-
-  renderProvidersEditor();
-  renderRoleRoutingSelectors();
-
-  // External search
-  const ext = appState.settings.external_search;
-  document.getElementById("ext-openalex-email").value = ext.openalex_email || "";
-  document.getElementById("ext-online-verify").checked = !!ext.online_citation_verify;
-  document.getElementById("ext-tavily-masked").textContent = ext.has_tavily_key
-    ? `已配置 Key：${ext.tavily_api_key_masked}`
-    : "未配置（仅使用免 Key 学术源或 Search-LLM）";
-}
-
-function renderProvidersEditor() {
-  const container = document.getElementById("providers-list");
-  const providers = appState.settings.providers;
-  container.innerHTML = providers
-    .map(
-      (p, idx) => `
-      <div class="provider-card" data-pidx="${idx}">
-        <div class="provider-header">
-          <div class="row">
-            <strong>${escapeHtml(p.display_name)}</strong>
-            <span class="badge badge-purple mono">${escapeHtml(p.provider_id)}</span>
-            ${p.has_stored_key
-              ? `<span class="badge badge-green">Key 已配置 (${escapeHtml(p.masked_key)})</span>`
-              : `<span class="badge badge-amber">未配置 Key</span>`}
-          </div>
-          <div class="row">
-            <button class="btn btn-sm" onclick="fetchModelsForProvider(${idx})">🔄 拉取可用模型</button>
-            <button class="btn btn-sm" onclick="removeProvider(${idx})">删除</button>
-          </div>
-        </div>
-        <div class="grid-3">
-          <div class="field">
-            <label>端点名称</label>
-            <input type="text" class="p-name" value="${escapeHtml(p.display_name)}" />
-          </div>
-          <div class="field">
-            <label>Base URL</label>
-            <input type="text" class="p-url mono" value="${escapeHtml(p.base_url)}" />
-          </div>
-          <div class="field">
-            <label>API Key（留空保持已存 Key，仅本地保存在 data/.credentials.json）</label>
-            <input type="password" class="p-key" placeholder="${p.has_stored_key ? '已保存，留空不修改' : '输入 sk-...'}" />
-          </div>
-        </div>
-        <div class="grid-2">
-          <div class="field">
-            <label>环境变量回退名（可选，如 DEEPSEEK_API_KEY）</label>
-            <input type="text" class="p-env mono" value="${escapeHtml(p.api_key_env || '')}" />
-          </div>
-          <div class="field">
-            <label>可用模型列表（逗号分隔，可点击右上角「拉取可用模型」自动填充）</label>
-            <input type="text" class="p-models mono" value="${escapeHtml((p.models || []).join(', '))}" />
-          </div>
-        </div>
-        <div class="status-msg p-status"></div>
-      </div>`
-    )
-    .join("");
-}
-
-function syncProvidersFromDOM() {
-  const cards = document.querySelectorAll("#providers-list .provider-card");
-  const updated = [];
-  cards.forEach((card) => {
-    const idx = Number(card.dataset.pidx);
-    const orig = appState.settings.providers[idx];
-    const models = card
-      .querySelector(".p-models")
-      .value.split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    updated.push({
-      provider_id: orig.provider_id,
-      display_name: card.querySelector(".p-name").value.trim() || orig.provider_id,
-      api_protocol: orig.api_protocol || "openai-completions",
-      base_url: card.querySelector(".p-url").value.trim(),
-      api_key_env: card.querySelector(".p-env").value.trim(),
-      api_key: card.querySelector(".p-key").value.trim() || null,
-      models,
-      default_thinking: orig.default_thinking || false,
+  let studyNames = ResearchLabels.create();
+  function rebuildStudyNames() {
+    const kb = state.kbData, cards = state.m0Data?.calibration_package;
+    studyNames = ResearchLabels.create({
+      nodes: [...(cards?.card3_t1?.nodes || []), ...(kb?.t1?.active_nodes || [])],
+      sources: kb?.t3?.sources || cards?.card5_t3?.sources || [],
+      definitions: kb?.t0?.definitions || cards?.card2_t0?.operational_definitions || [],
+      sets: kb?.t2?.hypothesis_sets || [], datasets: kb?.vault || [],
     });
-  });
-  return updated;
-}
-
-function renderRoleRoutingSelectors() {
-  const s = appState.settings;
-  const provOptions = s.providers
-    .map((p) => `<option value="${escapeHtml(p.provider_id)}">${escapeHtml(p.display_name)} (${escapeHtml(p.provider_id)})</option>`)
-    .join("");
-
-  ["pllm", "qllm", "sllm"].forEach((prefix) => {
-    const sel = document.getElementById(`${prefix}-provider`);
-    sel.innerHTML = provOptions;
-  });
-
-  document.getElementById("pllm-provider").value = s.pllm.provider_id;
-  document.getElementById("pllm-model").value = s.pllm.model;
-  document.getElementById("pllm-temp").value = s.pllm.temperature;
-  document.getElementById("pllm-thinking").checked = !!s.pllm.enable_thinking;
-
-  document.getElementById("qllm-provider").value = s.qllm.provider_id;
-  document.getElementById("qllm-model").value = s.qllm.model;
-  document.getElementById("qllm-temp").value = s.qllm.temperature;
-
-  document.getElementById("sllm-enabled").checked = !!s.search_llm.enabled;
-  document.getElementById("sllm-preset").value = s.search_llm.preset;
-  document.getElementById("sllm-provider").value = s.search_llm.provider_id;
-  document.getElementById("sllm-model").value = s.search_llm.model;
-  document.getElementById("sllm-extra-body").value = s.search_llm.extra_body_json || "{}";
-
-  refreshModelDatalists();
-}
-
-function refreshModelDatalists() {
-  const map = new Map(appState.settings.providers.map((p) => [p.provider_id, p.models || []]));
-  ["pllm", "qllm", "sllm"].forEach((prefix) => {
-    const pid = document.getElementById(`${prefix}-provider`).value;
-    const dl = document.getElementById(`${prefix}-models-dl`);
-    dl.innerHTML = (map.get(pid) || []).map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
-  });
-}
-
-["pllm", "qllm", "sllm"].forEach((prefix) => {
-  document.getElementById(`${prefix}-provider`).addEventListener("change", refreshModelDatalists);
-});
-
-document.getElementById("btn-copy-pllm-to-qllm").addEventListener("click", () => {
-  document.getElementById("qllm-provider").value = document.getElementById("pllm-provider").value;
-  document.getElementById("qllm-model").value = document.getElementById("pllm-model").value;
-  document.getElementById("qllm-temp").value = "0.0";
-  refreshModelDatalists();
-  toast("Q-LLM 已一键复用 P-LLM 的端点与模型（温度已锁定 0.0）");
-});
-
-document.getElementById("btn-add-provider").addEventListener("click", () => {
-  const pid = `custom-${Date.now().toString(36).slice(-4)}`;
-  appState.settings.providers.push({
-    provider_id: pid,
-    display_name: "自定义 OpenAI 兼容端点",
-    api_protocol: "openai-completions",
-    base_url: "https://api.example.com/v1",
-    api_key_env: "",
-    has_stored_key: false,
-    masked_key: "",
-    models: [],
-    default_thinking: false,
-  });
-  renderProvidersEditor();
-  renderRoleRoutingSelectors();
-});
-
-window.removeProvider = function (idx) {
-  if (appState.settings.providers.length <= 1) {
-    toast("至少保留一个模型提供商端点", true);
-    return;
+    (cards?.card1_scope?.ambiguity_slots || []).forEach(slot => studyNames.add(slot.slot_id, slot.question));
   }
-  appState.settings.providers.splice(idx, 1);
-  renderProvidersEditor();
-  renderRoleRoutingSelectors();
-};
+  // Only use this for visible study text. Form values, file names and formulas keep their contracts.
+  const studyText = (value, fallback) => escapeHtml(studyNames.label(value, fallback));
 
-window.fetchModelsForProvider = async function (idx) {
-  const card = document.querySelector(`#providers-list .provider-card[data-pidx="${idx}"]`);
-  const orig = appState.settings.providers[idx];
-  const statusEl = card.querySelector(".p-status");
-  statusEl.className = "status-msg p-status";
-  statusEl.textContent = "正在调用 /models 拉取可用模型列表...";
-  try {
-    const res = await apiJson("/api/providers/fetch-models", {
-      method: "POST",
-      body: JSON.stringify({
-        provider_id: orig.provider_id,
-        base_url: card.querySelector(".p-url").value.trim(),
-        api_key: card.querySelector(".p-key").value.trim() || null,
-        api_key_env: card.querySelector(".p-env").value.trim(),
-      }),
-    });
-    if (res.ok && res.models.length > 0) {
-      card.querySelector(".p-models").value = res.models.join(", ");
-      appState.settings.providers[idx].models = res.models;
-      refreshModelDatalists();
-      statusEl.className = "status-msg p-status status-ok";
-      statusEl.textContent = `拉取成功：共发现 ${res.count} 个可用模型`;
-    } else {
-      statusEl.className = "status-msg p-status status-err";
-      statusEl.textContent = res.error || "端点未返回模型列表，可手动输入模型 ID";
+  function toast(msg, isError = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.className = isError ? "toast toast-err" : "toast";
+    el.style.display = "block";
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(() => {
+      el.style.display = "none";
+    }, 3800);
+  }
+
+  async function api(url, options = {}) {
+    const opts = { ...options };
+    if (opts.body && !(opts.body instanceof FormData) && typeof opts.body === "object") {
+      opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+      opts.body = JSON.stringify(opts.body);
     }
-  } catch (err) {
-    statusEl.className = "status-msg p-status status-err";
-    statusEl.textContent = err.message;
-  }
-};
-
-window.testRole = async function (roleKey) {
-  const providers = syncProvidersFromDOM();
-  const pid = document.getElementById(`${roleKey}-provider`).value;
-  const model = document.getElementById(`${roleKey}-model`).value.trim();
-  const prov = providers.find((p) => p.provider_id === pid);
-  const msgEl = document.getElementById(`${roleKey}-test-msg`);
-  if (!prov || !model) {
-    msgEl.className = "status-msg status-err";
-    msgEl.textContent = "请先选择端点并填写模型 ID";
-    return;
-  }
-  msgEl.className = "status-msg";
-  msgEl.textContent = "正在测试连通性...";
-  try {
-    const res = await apiJson("/api/providers/test", {
-      method: "POST",
-      body: JSON.stringify({
-        provider_id: prov.provider_id,
-        base_url: prov.base_url,
-        model,
-        api_key: prov.api_key,
-        api_key_env: prov.api_key_env,
-        enable_thinking: roleKey === "pllm" && document.getElementById("pllm-thinking").checked,
-      }),
-    });
-    if (res.ok) {
-      msgEl.className = "status-msg status-ok";
-      msgEl.textContent = `连通成功 (${res.latency_ms}ms) · 模型: ${res.model} · 回复: ${res.reply_preview}`;
-    } else {
-      msgEl.className = "status-msg status-err";
-      msgEl.textContent = `连接失败 (${res.latency_ms}ms): ${res.error}`;
+    const resp = await fetch(url, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const detail = data.detail || data.error;
+      throw new Error(Array.isArray(detail) ? detail.map(x=>[x.loc?.slice(1).join("."), x.msg].filter(Boolean).join(" ")).join("；") : detail || `请求失败 (${resp.status})`);
     }
-  } catch (err) {
-    msgEl.className = "status-msg status-err";
-    msgEl.textContent = err.message;
+    return data;
   }
-};
 
-document.getElementById("btn-save-settings").addEventListener("click", async () => {
-  const statusEl = document.getElementById("save-settings-status");
-  try {
-    const payload = {
-      providers: syncProvidersFromDOM(),
-      pllm: {
-        provider_id: document.getElementById("pllm-provider").value,
-        model: document.getElementById("pllm-model").value.trim(),
-        temperature: Number(document.getElementById("pllm-temp").value || 0.2),
-        enable_thinking: document.getElementById("pllm-thinking").checked,
-      },
-      qllm: {
-        provider_id: document.getElementById("qllm-provider").value,
-        model: document.getElementById("qllm-model").value.trim(),
-        temperature: Number(document.getElementById("qllm-temp").value || 0.0),
-        enable_thinking: false,
-      },
-      search_llm: {
-        enabled: document.getElementById("sllm-enabled").checked,
-        provider_id: document.getElementById("sllm-provider").value,
-        model: document.getElementById("sllm-model").value.trim(),
-        preset: document.getElementById("sllm-preset").value,
-        extra_body_json: document.getElementById("sllm-extra-body").value.trim() || "{}",
-        tools_json: "[]",
-      },
-      openalex_email: document.getElementById("ext-openalex-email").value.trim(),
-      tavily_api_key: document.getElementById("ext-tavily-key").value.trim() || null,
-      online_citation_verify: document.getElementById("ext-online-verify").checked,
+  function renderSimpleMarkdown(md) {
+    if (!md) return "";
+    const lines = escapeHtml(md).split("\n");
+    const out = [];
+    let inList = false;
+    for (const raw of lines) {
+      let line = raw
+        .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+        .replace(/`([^`]+)`/g, "<code>$1</code>");
+      if (line.startsWith("### ")) {
+        if (inList) { out.push("</ul>"); inList = false; }
+        out.push(`<h4>${line.slice(4)}</h4>`);
+      } else if (line.startsWith("## ")) {
+        if (inList) { out.push("</ul>"); inList = false; }
+        out.push(`<h3>${line.slice(3)}</h3>`);
+      } else if (/^\s*[-*]\s+/.test(line)) {
+        if (!inList) { out.push("<ul>"); inList = true; }
+        out.push(`<li>${line.replace(/^\s*[-*]\s+/, "")}</li>`);
+      } else if (/^\s*\d+\.\s+/.test(line)) {
+        if (!inList) { out.push("<ul>"); inList = true; }
+        out.push(`<li>${line.replace(/^\s*\d+\.\s+/, "")}</li>`);
+      } else if (line.trim() === "") {
+        if (inList) { out.push("</ul>"); inList = false; }
+      } else {
+        if (inList) { out.push("</ul>"); inList = false; }
+        out.push(`<p style="margin:4px 0;">${line}</p>`);
+      }
+    }
+    if (inList) out.push("</ul>");
+    return out.join("");
+  }
+
+  const GRADE_LABELS = {
+    SYSTEMATIC_REVIEW_RCT_DCE: { text: "顶刊综述 / RCT / DCE", cls: "badge-green" },
+    LARGE_OBSERVATIONAL_ECONOMETRIC: { text: "大样本计量研究", cls: "badge-blue" },
+    SURVEY_INDUSTRY_REPORT: { text: "行业报告 / 问卷调研", cls: "badge-amber" },
+    MEDIA_OPINION: { text: "媒体综述 / 观点", cls: "badge-slate" },
+  };
+
+  const ROLE_LABELS = {
+    outcome: { text: "目标因变量", cls: "badge-teal" },
+    observable: { text: "可观测因子", cls: "badge-blue" },
+    controllable: { text: "可控干预因子", cls: "badge-green" },
+    latent_moderator: { text: "潜在调节/混杂", cls: "badge-purple" },
+  };
+
+  const STATUS_META = {
+    SIMULATION_COMPLETE: { text: "仿真对照已完成" },
+    CONVERGED_IN_SILICO: { text: "仿真已收敛 (IN_SILICO)", dot: "dot-blue", badge: "badge-blue" },
+    AWAITING_DATA: { text: "待补充观测数据" },
+    PARTIAL_RESULT: { text: "已有阶段结果" },
+    LEGACY_RESULT: { text: "历史结果待核实" },
+    CONVERGED: { text: "实证已收敛", dot: "dot-green", badge: "badge-green" },
+    APPROVED_READY_FOR_M1: { text: "已锁版·待发现", dot: "dot-blue", badge: "badge-blue" },
+    AWAITING_HAG: { text: "待人机校准", dot: "dot-amber", badge: "badge-amber" },
+    STOPPED_WITH_REPORT: { text: "已出探索报告", dot: "dot-slate", badge: "badge-slate" },
+  };
+
+  const project = () => state.projects.find(p => p.project_id === state.currentProjectId);
+  const titles = { welcome: "新建研究", discovery: "研究记录", hag: "研究校准", kb: "知识库", system: "设置与元进化" };
+  const journal = createResearchJournal({ api, escapeHtml, renderMarkdown: renderSimpleMarkdown, currentProject: project, setView, syncProjects });
+  const storeKey = "scientific-rsi.selected-project";
+  function closeSidebar() {
+    $("sidebar").classList.add("hidden-mobile");
+    $("sidebar-scrim").hidden = true;
+  }
+  function setView(viewName, runId = null) {
+    journal.pause();
+    closeSidebar();
+    if (viewName === "welcome") {
+      state.currentProjectId = null;
+      localStorage.removeItem(storeKey);
+      if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+      renderSidebarProjects();
+    }
+    state.view = viewName;
+    document.querySelectorAll(".nav-item").forEach(b => {
+      b.classList.toggle("active", b.dataset.view === viewName);
+      if(b.dataset.view === viewName) b.setAttribute("aria-current","page");
+      else b.removeAttribute("aria-current");
+    });
+    document.querySelectorAll(".view-panel").forEach(p => p.classList.toggle("active", p.id === "view-" + viewName));
+    $("stage-scroll").scrollTop = 0;
+    $("right-drawer").classList.add("collapsed");
+    updateHeader();
+    if (viewName === "kb" && project()) loadKB(state.currentProjectId);
+    if (viewName === "hag" && project()) loadM0(state.currentProjectId);
+    if (viewName === "discovery" && project()) journal.open(state.currentProjectId, runId);
+    if (viewName === "system") { loadSettings(); if(state.sysTab === "m6") loadM6(); }
+    if (viewName === "welcome") $("welcome-query-input").focus();
+  }
+
+  function setKBTab(tab) {
+    state.kbTab = tab;
+    document.querySelectorAll("#kb-subtabs .subtab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.kbtab === tab);
+    });
+    document.querySelectorAll(".kb-subpanel").forEach((p) => {
+      p.classList.toggle("active", p.id === `kb-panel-${tab}`);
+    });
+  }
+
+  function setDrawerTab(tab, ensureOpen = true) {
+    state.drawerTab = tab;
+    if (ensureOpen) {
+      $("right-drawer").classList.remove("collapsed");
+    }
+    document.querySelectorAll(".drawer-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.dtab === tab);
+    });
+    document.querySelectorAll(".drawer-body").forEach((p) => {
+      p.classList.toggle("active", p.id === `drawer-${tab}`);
+    });
+  }
+
+  // ==================== PROJECTS LIST & SELECTION ====================
+  async function syncProjects() {
+    const data = await api("/api/projects");
+    state.projects = data.projects || [];
+    renderSidebarProjects();
+    updateHeader();
+  }
+  async function loadProjects() {
+    try {
+      await syncProjects();
+      const linked = new URLSearchParams(location.hash.slice(1)).get("project");
+      const saved = linked || localStorage.getItem(storeKey);
+      const first = state.projects.find(p=>p.project_id === saved) || state.projects.find(p=>!p.demo_mode);
+      if(first) selectProject(first.project_id);
+      else setView("welcome");
+    } catch (err) {
+      setView("welcome");
+      $("sidebar-project-list").textContent = "无法读取项目。请刷新重试。";
+      toast(err.message,true);
+    }
+  }
+  function renderSidebarProjects() {
+    const list = $("sidebar-project-list");
+    const projectButton = p => {
+      const current = p.project_id === state.currentProjectId;
+      const status = p.latest_run?.status;
+      const labels = {queued:"排队中", running:"进行中", failed:"运行失败", interrupted:"运行中断", needs_revision:"候选待修订"};
+      const summary = reviewTimeoutLabel(p.latest_run) || labels[status] || STATUS_META[p.status]?.text || "研究项目";
+      return '<button class="project-card-item '+(current?'active':'')+'" data-pid="'+escapeHtml(p.project_id)+'" '+(current?'aria-current="true"':'')+'><span class="proj-item-title">'+escapeHtml(p.query_raw||"未命名研究")+'</span><span class="proj-item-meta">'+escapeHtml(summary)+'</span></button>';
     };
-    await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
-    document.getElementById("ext-tavily-key").value = "";
-    await loadSettings();
-    statusEl.className = "status-msg status-ok";
-    statusEl.textContent = "已保存并立即生效！";
-    toast("模型与检索配置保存成功");
-  } catch (err) {
-    statusEl.className = "status-msg status-err";
-    statusEl.textContent = err.message;
-    toast(err.message, true);
+    const live = state.projects.filter(p=>!p.demo_mode);
+    const archive = state.projects.filter(p=>p.demo_mode);
+    list.innerHTML = live.map(projectButton).join("") || '<p class="project-empty">暂无研究项目</p>';
+    if(archive.length) list.innerHTML += '<details class="archive-projects" '+(project()?.demo_mode?'open':'')+'><summary>历史演示归档 ('+archive.length+')</summary>'+archive.map(projectButton).join("")+'</details>';
+    list.querySelectorAll("[data-pid]").forEach(b=>b.onclick=()=>selectProject(b.dataset.pid));
   }
-});
-
-// ============================================================
-// TAB 2: M0 Cold-Start & 5-Card HAG Workbench
-// ============================================================
-async function refreshProjects(selectId = null) {
-  const data = await apiJson("/api/projects");
-  appState.projects = data.projects || [];
-  const opts = appState.projects.length
-    ? appState.projects
-        .map(
-          (p) =>
-            `<option value="${escapeHtml(p.project_id)}">[${escapeHtml(p.status)}] ${escapeHtml(p.project_id)} · ${escapeHtml(p.query_raw.slice(0, 24))}</option>`
-        )
-        .join("")
-    : `<option value="">（暂无项目，请先启动 M0 冷启动）</option>`;
-
-  document.getElementById("project-selector").innerHTML = opts;
-  document.getElementById("m1-project-selector").innerHTML = opts;
-  document.getElementById("m2-project-selector").innerHTML = opts;
-  document.getElementById("loop-project-selector").innerHTML = opts;
-  document.getElementById("kb-project-selector").innerHTML = opts;
-
-  const target = selectId || appState.currentProjectId || (appState.projects[0]?.project_id ?? null);
-  if (target) {
-    document.getElementById("project-selector").value = target;
-    document.getElementById("m1-project-selector").value = target;
-    document.getElementById("m2-project-selector").value = target;
-    document.getElementById("loop-project-selector").value = target;
-    document.getElementById("kb-project-selector").value = target;
-    appState.currentProjectId = target;
+  function selectProject(id, runId = null) {
+    state.currentProjectId = id;
+    localStorage.setItem(storeKey,id);
+    const fragment = "#project=" + encodeURIComponent(id);
+    if (location.hash !== fragment) history.replaceState(null, "", fragment);
+    state.selectedElement = state.t3RecallHits = state.t3HighlightId = state.kbData = state.m0Data = null;
+    rebuildStudyNames();
+    state.hagDraft = {selectedSlots:{},addVariables:[],removeVariableIds:[],mergeInstructions:[],banSourceIds:[]};
+    state.graphPositions = {};
+    $("hag-workspace").textContent = "正在读取校准记录…";
+    renderSidebarProjects();
+    renderCopilotChat();
+    setView("discovery",runId);
   }
-}
-
-document.getElementById("btn-refresh-projects").addEventListener("click", () => refreshProjects());
-document.getElementById("project-selector").addEventListener("change", (e) => {
-  if (e.target.value) loadProjectM0(e.target.value);
-});
-
-document.getElementById("btn-m0-start").addEventListener("click", async () => {
-  const btn = document.getElementById("btn-m0-start");
-  const queryRaw = document.getElementById("m0-query-input").value.trim();
-  const demoMode = document.getElementById("m0-demo-mode").checked;
-  if (!queryRaw) return toast("请输入一句话科研需求", true);
-
-  btn.disabled = true;
-  btn.textContent = "⏳ 正在执行 M0-1 ~ M0-3（检索与 Q-LLM 清洗中）...";
-  try {
-    const res = await apiJson("/api/m0/start", {
-      method: "POST",
-      body: JSON.stringify({ query_raw: queryRaw, demo_mode: demoMode }),
+  function updateHeader() {
+    const p=project(), name=titles[state.view] || "研究记录";
+    $("header-view-label").textContent=name;
+    $("header-project-title").textContent=p && ["discovery","hag","kb"].includes(state.view) ? (p.query_raw || name) : name;
+    $("header-project-meta").textContent=p && ["discovery","hag","kb"].includes(state.view) ? name : "";
+    $("btn-toggle-drawer").hidden=state.view!=="kb";
+    $("header-anchor-seal").hidden=state.view!=="kb" || !state.kbData;
+    document.querySelectorAll("#main-nav [data-view]").forEach(b=>{
+      const wantsDocs = ["hag","kb"].includes(b.dataset.view);
+      const preparing = !p?.charter_locked && p?.latest_run?.kind==="m0" && p.latest_run.status!=="completed";
+      b.disabled = b.dataset.view!=="system" && (!p || (wantsDocs && preparing));
     });
-    resetPendingEdits();
-    appState.currentProjectId = res.project_id;
-    appState.currentM0 = { ...res, demo_mode: demoMode };
-    await refreshProjects(res.project_id);
-    await renderM0Workspace();
-    toast(`M0 冷启动完成！项目 ${res.project_id} 等待 HAG 校准`);
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "🚀 启动 M0 冷启动";
   }
-});
-
-function resetPendingEdits() {
-  appState.pendingMergeIds = new Set();
-  appState.pendingRemoveIds = new Set();
-  appState.pendingBanIds = new Set();
-  appState.pendingAddVars = [];
-  appState.pendingMerges = [];
-}
-
-async function loadProjectM0(projectId) {
-  try {
-    const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/m0`);
-    resetPendingEdits();
-    appState.currentProjectId = projectId;
-    appState.currentM0 = data;
-    await renderM0Workspace();
-  } catch (err) {
-    toast(err.message, true);
+  async function startNewResearch(ev) {
+    ev.preventDefault();
+    const field=$("welcome-query-input"), btn=$("btn-welcome-start"), msg=$("welcome-error");
+    const query=field.value.trim();
+    if(!query) {field.focus();return;}
+    btn.disabled=true;
+    msg.hidden=true;
+    try {
+      const folder=$("welcome-workspace").value.trim();
+      const body={kind:"m0",query_raw:query};
+      if(folder) body.workspace_dir=folder;
+      const {run}=await api("/api/runs",{method:"POST",body});
+      await syncProjects();
+      selectProject(run.project_id,run.run_id);
+      field.value="";
+      $("welcome-workspace").value="";
+    } catch(err) {msg.textContent=err.message;msg.hidden=false;}
+    finally {btn.disabled=false;}
   }
-}
 
-async function renderM0Workspace() {
-  const root = document.getElementById("m0-workspace");
-  const m0 = appState.currentM0;
-  if (!m0) {
-    root.innerHTML = `<div class="card"><p class="section-sub">尚未加载项目。点击上方「🚀 启动 M0 冷启动」即可开始。</p></div>`;
-    return;
+  // ==================== VIEW 1: KNOWLEDGE BASE STUDIO (T0-T3) ====================
+  async function loadKB(projectId, upToSeq = null) {
+    if (!projectId) return;
+    try {
+      const qs = upToSeq ? `?t1_up_to_seq=${encodeURIComponent(upToSeq)}` : "";
+      const data = await api(`/api/projects/${encodeURIComponent(projectId)}/kb${qs}`);
+      if (state.currentProjectId !== projectId) return;
+      state.kbData = data;
+      rebuildStudyNames();
+      updateHeader();
+      renderKBStudio();
+    } catch (err) {
+      toast(`加载知识库失败：${err.message}`, true);
+    }
   }
-  const pkg = m0.calibration_package;
-  const isLocked = m0.status !== "AWAITING_HAG";
 
-  let bannerHtml = "";
-  if (m0.status === "APPROVED_READY_FOR_M1" && m0.charter) {
-    const diff = m0.alignment_diff || {};
-    bannerHtml = `
-      <div class="card" style="border-color: var(--green); background: rgba(52,211,153,0.08);">
-        <div class="row" style="justify-content:space-between;">
-          <h3 style="color: var(--green); margin: 0;">✅ M0 校准已通过 · KB_v0 已冻结，随时进入 M1 内环</h3>
-          <button class="btn btn-primary btn-sm" onclick="switchTab('m1')">➡️ 进入 M1 界定本轮问题</button>
+  function renderKBStudio() {
+    const kb = state.kbData;
+    if (!kb) return;
+
+    // Update top anchor seal
+    const seal = $("header-anchor-seal");
+    if (kb.ledger_integrity?.ok) {
+      seal.className = "anchor-seal";
+      $("header-seal-text").textContent = `SHA-256 账本完好 · ${kb.ledger_integrity.total_events} 事件`;
+    } else {
+      seal.className = "anchor-seal warn";
+      $("header-seal-text").textContent = "账本完整性告警";
+    }
+
+    const activeSources = (kb.t3.sources || []).filter((s) => !(s.tags || []).includes("BANNED_BY_HUMAN"));
+    const openConflicts = (kb.t2.conflicts || []).filter((c) => !c.resolved);
+    const openAnomalies = (kb.t2.anomalies || []).filter((a) => !a.resolved);
+
+    // 1. Top 4-Tier KPI Ribbon
+    $("kb-ribbon").innerHTML = `
+      <div class="kpi-tile kpi-t0" data-jump-kbtab="t0">
+        <div class="kpi-head">
+          <span>T0 硬核与边界</span>
+          <span class="badge ${kb.t0.locked ? "badge-green" : "badge-amber"}">${kb.t0.locked ? "已冻结" : "草案待校准"}</span>
         </div>
-        <div class="grid-3 mono" style="margin-top:8px;">
-          <div>Charter Hash: ${escapeHtml(m0.charter.charter_hash.slice(0, 26))}...</div>
-          <div>KB_v0 Hash: ${escapeHtml(m0.charter.kb_v0_hash.slice(0, 26))}...</div>
-          <div>M0_Alignment_F1: <strong>${diff.alignment_f1 ?? '-'}</strong>（修订 ${diff.revision_rounds ?? 0} 轮）</div>
-        </div>
-        <div style="margin-top: 8px; font-size: 13px; color: #cbd5e1;">
-          新增变量: ${escapeHtml((diff.v_add || []).join(", ") || "无")} ·
-          合并变量: ${escapeHtml((diff.v_merge || []).map((m) => `${m.merged_from.join("+")}→${m.merged_into}`).join("; ") || "无")} ·
-          剔除信源: ${escapeHtml((diff.s_ban || []).length)} 条 ·
-          挂载私数: ${escapeHtml((diff.s_upload || []).length)} 份
-        </div>
-      </div>`;
-  } else if (m0.status === "STOPPED_WITH_REPORT") {
-    bannerHtml = `
-      <div class="card" style="border-color: var(--amber);">
-        <h3 style="color: var(--amber);">📄 已按 HAG STOP 路径生成《探索性证据综合报告》</h3>
-        <div class="pre-box">${escapeHtml(m0.exploratory_report_md || "")}</div>
-      </div>`;
-  }
-
-  // Card 1: Scope & Slots
-  const slotsHtml = pkg.card1_scope.ambiguity_slots
-    .map((slot) => {
-      const cur = pkg.card1_scope.current_slot_selections[slot.slot_id] || slot.default_for_draft;
-      const radios = slot.candidate_options
-        .map(
-          (opt, i) => `
-          <label style="display:flex;align-items:center;gap:6px;color:#e2e8f0;font-weight:400;margin:4px 0;cursor:pointer;">
-            <input type="radio" name="slot-${escapeHtml(slot.slot_id)}" value="${escapeHtml(opt)}" ${cur === opt ? "checked" : ""} ${isLocked ? "disabled" : ""} />
-            ${escapeHtml(opt)}
-          </label>`
-        )
-        .join("");
-      return `
-        <div class="route-box">
-          <strong>${escapeHtml(slot.question)}</strong> <span class="badge badge-blue mono">${escapeHtml(slot.slot_id)}</span>
-          <div style="margin-top:6px;">${radios}</div>
-          <input type="text" class="slot-custom" data-slot="${escapeHtml(slot.slot_id)}" value="${escapeHtml(cur)}" ${isLocked ? "disabled" : ""} placeholder="或直接输入自定义口径..." style="margin-top:6px;" />
-        </div>`;
-    })
-    .join("");
-
-  // Card 2: T0 Axioms & Definitions
-  const t0Html = `
-    <div class="grid-2">
-      <div>
-        <h4>数学守恒与硬核公理</h4>
-        ${pkg.card2_t0.axioms
-          .map(
-            (a) =>
-              `<div class="route-box"><strong>${escapeHtml(a.name)}</strong> <span class="badge badge-amber">${escapeHtml(a.status)}</span><div class="mono" style="margin-top:4px;color:var(--primary);">${escapeHtml(a.expression)}</div><div style="color:var(--muted);font-size:12px;">${escapeHtml(a.description)}</div></div>`
-          )
-          .join("")}
+        <div class="kpi-value">${(kb.t0.axioms || []).length} 公理 · ${(kb.t0.definitions || []).length} 口径</div>
+        <div class="kpi-sub">${escapeHtml(kb.t0.scope?.population || "人群边界待定")}</div>
       </div>
-      <div>
-        <h4>指标操作化口径定义</h4>
-        ${pkg.card2_t0.operational_definitions
-          .map(
-            (d) =>
-              `<div class="route-box"><strong>${escapeHtml(d.target_construct)} · ${escapeHtml(d.metric_name)}</strong><div class="mono" style="margin-top:4px;color:var(--green);">${escapeHtml(d.mathematical_formula)}</div><div style="color:var(--muted);font-size:12px;">实证通道：${escapeHtml(d.empirical_channel)}</div></div>`
-          )
-          .join("")}
+
+      <div class="kpi-tile kpi-t1" data-jump-kbtab="t1">
+        <div class="kpi-head">
+          <span>T1 实证因果图谱</span>
+          <span class="badge badge-teal">${kb.latest_audit ? "含实证后验" : "M0 文献骨架"}</span>
+        </div>
+        <div class="kpi-value">${kb.t1.active_nodes.length} 节点 · ${kb.t1.active_edges.length} 因果边</div>
+        <div class="kpi-sub">图谱更新 #${kb.t1_replayed_seq || 0} · ${(kb.t1.active_clusters || []).length} 参数簇</div>
       </div>
-    </div>`;
 
-  // Card 3: T1 Skeleton + Mermaid + Variable Merge/Add/Remove
-  const nodeRows = pkg.card3_t1.nodes
-    .map(
-      (n) => `
-      <tr>
-        <td><input type="checkbox" class="chk-merge-node" value="${escapeHtml(n.node_id)}" ${isLocked || n.role === "outcome" ? "disabled" : ""} /></td>
-        <td class="mono">${escapeHtml(n.node_id)}</td>
-        <td><strong>${escapeHtml(n.name)}</strong></td>
-        <td><span class="badge ${n.role === "outcome" ? "badge-purple" : n.role === "latent_moderator" ? "badge-amber" : "badge-blue"}">${escapeHtml(n.role)}</span></td>
-        <td class="mono">${escapeHtml(n.origin)}</td>
-        <td>${!isLocked && n.role !== "outcome" ? `<button class="btn btn-sm" onclick="toggleRemoveVar('${escapeHtml(n.node_id)}')">${appState.pendingRemoveIds.has(n.node_id) ? "撤销删除" : "标记删除"}</button>` : "-"}</td>
-      </tr>`
-    )
-    .join("");
+      <div class="kpi-tile kpi-t2" data-jump-kbtab="t2">
+        <div class="kpi-head">
+          <span>T2 分歧与预注册</span>
+          <span class="badge ${openAnomalies.length ? "badge-red" : "badge-amber"}">${openAnomalies.length ? `${openAnomalies.length} 范式异常` : `${openConflicts.length} 文献分歧`}</span>
+        </div>
+        <div class="kpi-value">${(kb.t2.hypothesis_sets || []).length} 预注册假设群</div>
+        <div class="kpi-sub">${(kb.t2.route_drafts || []).length} 套建模路线草案</div>
+      </div>
 
-  const edgeRows = pkg.card3_t1.edges
-    .map(
-      (e) => `
-      <tr>
-        <td>${escapeHtml(e.source_name)} → ${escapeHtml(e.target_name)}</td>
-        <td class="mono"><span class="badge badge-amber">${escapeHtml(e.pag_endpoint)}</span></td>
-        <td><span class="meter"><span class="meter-fill" style="width:${Math.round(e.uncertainty_u * 100)}%"></span></span>${e.uncertainty_u.toFixed(2)}</td>
-        <td>${e.conflict_score.toFixed(2)}</td>
-        <td>${e.w_lit_post.toFixed(2)}</td>
-      </tr>`
-    )
-    .join("");
+      <div class="kpi-tile kpi-t3" data-jump-kbtab="t3">
+        <div class="kpi-head">
+          <span>T3 文献与数据</span>
+        </div>
+        <div class="kpi-value">${activeSources.length} 有效文献 · ${(kb.vault || []).length} 私有卷</div>
+        <div class="kpi-sub">${(kb.t3.public_datasets || []).length} 个公开数据集索引</div>
+      </div>
+    `;
 
-  // Card 4: T2 Conflicts & Routes
-  const conflictsHtml = pkg.card4_t2.open_conflicts.length
-    ? pkg.card4_t2.open_conflicts
-        .map(
-          (c) => `
-          <div class="conflict-box">
-            <strong>⚠️ ${escapeHtml(c.factor_or_edge)}</strong>
-            ${c.spread != null ? `<span class="badge badge-red">极差 ${(c.spread * 100).toFixed(1)}%</span>` : ""}
-            <div>${escapeHtml(c.summary)}</div>
-            <div style="font-size:12px;color:#fca5a5;margin-top:4px;">疑似调节/混杂因子：${escapeHtml((c.suspected_moderators || []).join(", ") || "待探索")}</div>
-          </div>`
-        )
-        .join("")
-    : `<p class="section-sub">暂未检测到显著定量分歧（极差 > 15%）。</p>`;
+    $("kb-ribbon").querySelectorAll(".kpi-tile").forEach((tile) => {
+      tile.addEventListener("click", () => setKBTab(tile.dataset.jumpKbtab));
+    });
 
-  const routesHtml = pkg.card4_t2.modeling_routes
-    .map(
-      (r) => `
-      <div class="route-box">
-        <strong>${escapeHtml(r.title)}</strong> <span class="badge badge-blue">${escapeHtml(r.model_family)}</span> <span class="badge badge-purple">${escapeHtml(r.required_channel)}</span>
-        <div style="margin-top:4px;">${escapeHtml(r.description)}</div>
-      </div>`
-    )
-    .join("");
+    // 2. Render each tier panel
+    renderT1GraphAndStats(kb);
+    renderT0Panel(kb);
+    renderT2Panel(kb);
+    renderT3Panel(kb);
 
-  // Card 5: T3 Sources + Private Data Upload
-  const sourceRows = pkg.card5_t3.top_sources
-    .map(
-      (s) => `
-      <tr>
-        <td>${!isLocked ? `<input type="checkbox" class="chk-ban-src" value="${escapeHtml(s.source_id)}" ${appState.pendingBanIds.has(s.source_id) ? "checked" : ""} />` : ""}</td>
-        <td class="mono">${escapeHtml(s.source_id)}</td>
-        <td>${escapeHtml(s.title)} <span style="color:var(--muted);">(${s.pub_year})</span></td>
-        <td><span class="badge ${s.grade === "MEDIA_OPINION" ? "badge-red" : "badge-blue"}">${escapeHtml(s.grade)}</span></td>
-        <td>${s.ess_single.toFixed(2)}</td>
-        <td><span class="badge ${s.verification_status === "FAILED" ? "badge-red" : "badge-green"}">${escapeHtml(s.verification_status)}</span></td>
-      </tr>`
-    )
-    .join("");
+    // Refresh inspector if an element is selected
+    if (state.selectedElement) {
+      renderInspector();
+    }
+  }
 
-  const vaultListHtml = pkg.card5_t3.mounted_private_datasets.length
-    ? pkg.card5_t3.mounted_private_datasets
-        .map(
-          (v) =>
-            `<div class="route-box mono">📦 ${escapeHtml(v.dataset_id)} · ${escapeHtml(v.original_filename)} · ${v.row_count ?? "?"} 行 · 列: [${escapeHtml((v.columns || []).join(", "))}] · ${escapeHtml(v.sha256.slice(0, 22))}...</div>`
-        )
-        .join("")
-    : `<div class="section-sub">尚未挂载私有数据文件。</div>`;
+  // -------------------- T1 INTERACTIVE SVG CAUSAL GRAPH --------------------
+  function computeInitialLayout(nodes, width, height) {
+    const outcomes = nodes.filter((n) => n.role === "outcome");
+    const moderators = nodes.filter((n) => n.role === "latent_moderator");
+    const factors = nodes.filter((n) => n.role !== "outcome" && n.role !== "latent_moderator");
 
-  const footerHtml = isLocked
-    ? ""
-    : `
-      <div class="hag-footer">
-        <div class="row" style="justify-content: space-between;">
-          <div class="grow">
-            <input type="text" id="hag-delta-queries" placeholder="若选 REVISE，可输入增量补检查询词（分号分隔，如：停车费 综合费用 bundled cost）" />
+    const pos = {};
+    // Outcome nodes on the right
+    outcomes.forEach((n, i) => {
+      pos[n.node_id] = {
+        x: width - 145,
+        y: ((i + 1) / (outcomes.length + 1)) * (height - 90) + 55,
+      };
+    });
+
+    // Factors arranged in 1 or 2 clean left/center columns
+    const leftCount = Math.ceil(factors.length / 2);
+    factors.forEach((n, i) => {
+      const col = factors.length > 5 && i >= leftCount ? 1 : 0;
+      const idxInCol = col === 0 ? i : i - leftCount;
+      const totalInCol = col === 0 ? (factors.length > 5 ? leftCount : factors.length) : factors.length - leftCount;
+      const x = factors.length > 5 ? (col === 0 ? 135 : 370) : 165;
+      const topPad = moderators.length ? 110 : 48;
+      const availH = height - topPad - 36;
+      const y = topPad + ((idxInCol + 0.5) / Math.max(1, totalInCol)) * availH;
+      pos[n.node_id] = { x, y };
+    });
+
+    // Moderators along the top band
+    moderators.forEach((n, i) => {
+      const x = 180 + ((i + 0.5) / Math.max(1, moderators.length)) * (width - 360);
+      pos[n.node_id] = { x, y: 52 };
+    });
+
+    return pos;
+  }
+
+  function renderT1GraphAndStats(kb) {
+    const svg = $("t1-svg-canvas");
+    const nodes = kb.t1.active_nodes || [];
+    const edges = kb.t1.active_edges || [];
+    const width = Math.max(760, $("t1-svg-viewport").clientWidth || 860);
+    const height = 440;
+
+    // Ensure every active node has a position
+    const defaults = computeInitialLayout(nodes, width, height);
+    for (const n of nodes) {
+      if (!state.graphPositions[n.node_id]) {
+        state.graphPositions[n.node_id] = defaults[n.node_id] || { x: width / 2, y: height / 2 };
+      }
+    }
+
+    const ns = "http://www.w3.org/2000/svg";
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    svg.innerHTML = "";
+
+    // Defs for PAG arrowheads and circle endpoints
+    const defs = document.createElementNS(ns, "defs");
+    defs.innerHTML = `
+      <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"></path>
+      </marker>
+      <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"></path>
+      </marker>
+      <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#6366f1"></path>
+      </marker>
+      <marker id="circle-end" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <circle cx="5" cy="5" r="3.4" fill="#ffffff" stroke="#475569" stroke-width="1.8"></circle>
+      </marker>
+    `;
+    svg.appendChild(defs);
+
+    const rootG = document.createElementNS(ns, "g");
+    const cx = width / 2;
+    const cy = height / 2;
+    rootG.setAttribute(
+      "transform",
+      `translate(${cx * (1 - state.graphZoom)}, ${cy * (1 - state.graphZoom)}) scale(${state.graphZoom})`
+    );
+    svg.appendChild(rootG);
+
+    const edgeLayer = document.createElementNS(ns, "g");
+    const nodeLayer = document.createElementNS(ns, "g");
+    rootG.appendChild(edgeLayer);
+    rootG.appendChild(nodeLayer);
+
+    const nodeW = 152;
+    const nodeH = 52;
+
+    // Draw Edges
+    edges.forEach((e, eIdx) => {
+      const p1 = state.graphPositions[e.source_id];
+      const p2 = state.graphPositions[e.target_id];
+      if (!p1 || !p2) return;
+
+      // Determine epistemic color & dash
+      let stroke = "#6366f1";
+      let dash = "5 4";
+      let markerKey = "arrow-indigo";
+      if (e.opinion_u < 0.25) {
+        stroke = "#059669";
+        dash = "";
+        markerKey = "arrow-green";
+      } else if (e.conflict_score >= 0.30) {
+        stroke = "#d97706";
+        dash = "7 4";
+        markerKey = "arrow-amber";
+      }
+
+      // Compute anchor points on node bounding box edges
+      const dx = p2.x - p1.x;
+      const dy = p2.y - p1.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const sx = p1.x + (dx / dist) * (nodeW * 0.5 + 4);
+      const sy = p1.y + (dy / dist) * (nodeH * 0.5 + 4);
+      const tx = p2.x - (dx / dist) * (nodeW * 0.5 + 8);
+      const ty = p2.y - (dy / dist) * (nodeH * 0.5 + 8);
+
+      const curveOffset = (eIdx % 2 === 0 ? -1 : 1) * (Math.abs(dy) < 45 ? 20 : 10);
+      const mx = (sx + tx) / 2;
+      const my = (sy + ty) / 2 + curveOffset;
+
+      const dStr = `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+      const isSelected = state.selectedElement?.type === "edge" && state.selectedElement?.id === e.edge_id;
+
+      const g = document.createElementNS(ns, "g");
+      g.setAttribute("class", `svg-edge-group ${isSelected ? "selected" : ""}`);
+
+      // Wide transparent hit area
+      const hit = document.createElementNS(ns, "path");
+      hit.setAttribute("d", dStr);
+      hit.setAttribute("fill", "none");
+      hit.setAttribute("stroke", "transparent");
+      hit.setAttribute("stroke-width", "16");
+      hit.setAttribute("class", "svg-edge-hit");
+      g.appendChild(hit);
+
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute("d", dStr);
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", stroke);
+      path.setAttribute("stroke-width", e.emp_n > 0 ? "2.6" : "2");
+      if (dash) path.setAttribute("stroke-dasharray", dash);
+      path.setAttribute("class", "svg-edge-path");
+
+      // PAG endpoint markers
+      const ep = e.pag_endpoint;
+      if (ep === "->") {
+        path.setAttribute("marker-end", `url(#${markerKey})`);
+      } else if (ep === "o->") {
+        path.setAttribute("marker-start", "url(#circle-end)");
+        path.setAttribute("marker-end", `url(#${markerKey})`);
+      } else if (ep === "<-o") {
+        path.setAttribute("marker-start", `url(#${markerKey})`);
+        path.setAttribute("marker-end", "url(#circle-end)");
+      } else if (ep === "<->") {
+        path.setAttribute("marker-start", `url(#${markerKey})`);
+        path.setAttribute("marker-end", `url(#${markerKey})`);
+      } else if (ep === "o-o") {
+        path.setAttribute("marker-start", "url(#circle-end)");
+        path.setAttribute("marker-end", "url(#circle-end)");
+      }
+      g.appendChild(path);
+
+      // Staggered pill label along the bezier curve to prevent label collisions
+      const t = 0.44 + (eIdx % 3) * 0.08;
+      const omt = 1 - t;
+      const lx = omt * omt * sx + 2 * omt * t * mx + t * t * tx;
+      const ly = omt * omt * sy + 2 * omt * t * my + t * t * ty;
+      const labelBg = document.createElementNS(ns, "rect");
+      labelBg.setAttribute("x", (lx - 42).toFixed(1));
+      labelBg.setAttribute("y", (ly - 10).toFixed(1));
+      labelBg.setAttribute("width", "84");
+      labelBg.setAttribute("height", "19");
+      labelBg.setAttribute("rx", "9");
+      labelBg.setAttribute("fill", isSelected ? "#eff6ff" : "#ffffff");
+      labelBg.setAttribute("stroke", isSelected ? "#2563eb" : "#e2e8f0");
+      labelBg.setAttribute("stroke-width", "1");
+      labelBg.style.cursor = "pointer";
+      g.appendChild(labelBg);
+
+      const labelTxt = document.createElementNS(ns, "text");
+      labelTxt.setAttribute("x", lx.toFixed(1));
+      labelTxt.setAttribute("y", (ly + 3).toFixed(1));
+      labelTxt.setAttribute("text-anchor", "middle");
+      labelTxt.setAttribute("font-size", "10.5");
+      labelTxt.setAttribute("font-weight", "600");
+      labelTxt.setAttribute("fill", stroke);
+      labelTxt.style.cursor = "pointer";
+      labelTxt.textContent = `${ep} u=${e.opinion_u.toFixed(2)}`;
+      g.appendChild(labelTxt);
+
+      g.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        state.selectedElement = { type: "edge", id: e.edge_id };
+        renderT1GraphAndStats(kb);
+        setDrawerTab("inspector", true);
+        renderInspector();
+      });
+
+      edgeLayer.appendChild(g);
+    });
+
+    // Build quick proportion lookup for factor badges on nodes
+    const propLookup = {};
+    const empiricalRIs = kb.latest_audit?.remaining_uncertainty_summary?.ri_estimates || [];
+    if (empiricalRIs.length) {
+      empiricalRIs.forEach((r) => {
+        propLookup[r.factor_name] = { val: r.mean_ri, empirical: true };
+      });
+    } else if (kb.t1.active_clusters?.length) {
+      const cl = kb.t1.active_clusters[0];
+      cl.factor_node_ids.forEach((fid, idx) => {
+        const nd = nodes.find((n) => n.node_id === fid);
+        if (nd && cl.posterior_proportions[idx] !== undefined) {
+          propLookup[nd.name] = { val: cl.posterior_proportions[idx], empirical: false };
+        }
+      });
+    }
+
+    // Draw Nodes
+    nodes.forEach((n) => {
+      const p = state.graphPositions[n.node_id];
+      const isSelected = state.selectedElement?.type === "node" && state.selectedElement?.id === n.node_id;
+      const g = document.createElementNS(ns, "g");
+      g.setAttribute("class", `svg-node ${isSelected ? "selected" : ""}`);
+      g.setAttribute("transform", `translate(${(p.x - nodeW / 2).toFixed(1)}, ${(p.y - nodeH / 2).toFixed(1)})`);
+
+      let fill = "#ffffff";
+      let stroke = "#2563eb";
+      let dash = "";
+      let textFill = "#0f172a";
+      if (n.role === "outcome") {
+        fill = "#0d9488";
+        stroke = "#0f766e";
+        textFill = "#ffffff";
+      } else if (n.role === "latent_moderator") {
+        fill = "#f5f3ff";
+        stroke = "#6366f1";
+        dash = "4 3";
+      } else if (n.role === "controllable") {
+        fill = "#ecfdf5";
+        stroke = "#059669";
+      }
+
+      const rect = document.createElementNS(ns, "rect");
+      rect.setAttribute("width", String(nodeW));
+      rect.setAttribute("height", String(nodeH));
+      rect.setAttribute("rx", "11");
+      rect.setAttribute("fill", fill);
+      rect.setAttribute("stroke", stroke);
+      rect.setAttribute("stroke-width", isSelected ? "3" : "1.8");
+      if (dash) rect.setAttribute("stroke-dasharray", dash);
+      g.appendChild(rect);
+
+      // Node Title
+      const title = document.createElementNS(ns, "text");
+      title.setAttribute("x", String(nodeW / 2));
+      title.setAttribute("y", "22");
+      title.setAttribute("text-anchor", "middle");
+      title.setAttribute("font-size", "12.5");
+      title.setAttribute("font-weight", "700");
+      title.setAttribute("fill", textFill);
+      const displayName = studyNames.label(n.name, "研究变量");
+      const shortName = displayName.length > 12 ? displayName.slice(0, 11) + "…" : displayName;
+      title.textContent = shortName;
+      g.appendChild(title);
+
+      // Subtitle (role or proportion)
+      const sub = document.createElementNS(ns, "text");
+      sub.setAttribute("x", String(nodeW / 2));
+      sub.setAttribute("y", "39");
+      sub.setAttribute("text-anchor", "middle");
+      sub.setAttribute("font-size", "10.5");
+      sub.setAttribute("fill", n.role === "outcome" ? "rgba(255,255,255,0.88)" : "#64748b");
+      const propInfo = propLookup[n.name];
+      if (propInfo) {
+        sub.textContent = `${propInfo.empirical ? "实证占比" : "先验占比"} ${(propInfo.val * 100).toFixed(1)}%`;
+      } else {
+        sub.textContent = ROLE_LABELS[n.role]?.text || n.role;
+      }
+      g.appendChild(sub);
+
+      // Drag & click support
+      let dragging = false;
+      let moved = false;
+      let startX = 0;
+      let startY = 0;
+      let origX = p.x;
+      let origY = p.y;
+
+      g.addEventListener("pointerdown", (ev) => {
+        dragging = true;
+        moved = false;
+        startX = ev.clientX;
+        startY = ev.clientY;
+        origX = state.graphPositions[n.node_id].x;
+        origY = state.graphPositions[n.node_id].y;
+        g.setPointerCapture(ev.pointerId);
+      });
+
+      g.addEventListener("pointermove", (ev) => {
+        if (!dragging) return;
+        const ddx = (ev.clientX - startX) / state.graphZoom;
+        const ddy = (ev.clientY - startY) / state.graphZoom;
+        if (Math.abs(ddx) > 3 || Math.abs(ddy) > 3) moved = true;
+        state.graphPositions[n.node_id] = {
+          x: Math.max(85, Math.min(width - 85, origX + ddx)),
+          y: Math.max(35, Math.min(height - 35, origY + ddy)),
+        };
+        if (moved) {
+          g.setAttribute(
+            "transform",
+            `translate(${(state.graphPositions[n.node_id].x - nodeW / 2).toFixed(1)}, ${(state.graphPositions[n.node_id].y - nodeH / 2).toFixed(1)})`
+          );
+        }
+      });
+
+      g.addEventListener("pointerup", (ev) => {
+        if (!dragging) return;
+        dragging = false;
+        try { g.releasePointerCapture(ev.pointerId); } catch (_) {}
+        if (moved) {
+          renderT1GraphAndStats(kb);
+        } else {
+          state.selectedElement = { type: "node", id: n.node_id };
+          renderT1GraphAndStats(kb);
+          setDrawerTab("inspector", true);
+          renderInspector();
+        }
+      });
+
+      nodeLayer.appendChild(g);
+    });
+
+    // Render Bitemporal Timeline Scrubber
+    const timeline = kb.t1_timeline || [];
+    const tBar = $("t1-timeline-bar");
+    if (timeline.length > 0) {
+      const maxIdx = timeline.length - 1;
+      const curIdx = Math.max(
+        0,
+        timeline.findIndex((e) => e.seq === kb.t1_replayed_seq)
+      );
+      const curEvt = timeline[curIdx >= 0 ? curIdx : maxIdx];
+      tBar.innerHTML = `
+        <div class="timeline-top">
+          <div>
+            <span class="badge badge-teal">图谱变更记录</span>
+            <strong style="margin-left:6px;font-size:13px;">事件 #${curEvt.seq} · ${studyText(curEvt.event_type)}</strong>
+            <span class="badge badge-slate" style="margin-left:4px;">${studyText(curEvt.actor_role)}</span>
+            <span style="color:var(--ink-muted);font-size:12px;margin-left:6px;">${studyText(curEvt.reason || "")}</span>
           </div>
-          <div class="row">
-            <button class="btn btn-amber" onclick="submitHAG('REVISE')">🔄 REVISE 增量补检</button>
-            <button class="btn btn-green" onclick="submitHAG('APPROVE')">✅ APPROVE 冻结 KB_v0 进 M1</button>
-            <button class="btn btn-red" onclick="submitHAG('STOP')">📄 STOP 导出探索报告</button>
+          <div class="row" style="gap:6px;">
+            <button class="btn btn-outline btn-sm" id="btn-tl-prev" ${curIdx <= 0 ? "disabled" : ""}>← 上一事件</button>
+            <button class="btn btn-outline btn-sm" id="btn-tl-next" ${curIdx >= maxIdx ? "disabled" : ""}>下一事件 →</button>
+            <button class="btn btn-primary btn-sm" id="btn-tl-latest" ${curIdx >= maxIdx ? "disabled" : ""}>最新快照</button>
           </div>
         </div>
-        <div id="hag-pending-summary" style="font-size:12px;color:var(--muted);margin-top:6px;"></div>
-      </div>`;
+        <div class="timeline-slider-row">
+          <span class="mono" style="color:var(--ink-muted);">#${timeline[0].seq}</span>
+          <input type="range" id="tl-range" min="0" max="${maxIdx}" value="${curIdx >= 0 ? curIdx : maxIdx}" />
+          <span class="mono" style="color:var(--ink-muted);">#${timeline[maxIdx].seq} (${timeline.length}步)</span>
+        </div>
+      `;
+      $("tl-range").addEventListener("change", (ev) => {
+        const idx = Number(ev.target.value);
+        loadKB(state.currentProjectId, timeline[idx].seq);
+      });
+      $("btn-tl-prev").addEventListener("click", () => {
+        if (curIdx > 0) loadKB(state.currentProjectId, timeline[curIdx - 1].seq);
+      });
+      $("btn-tl-next").addEventListener("click", () => {
+        if (curIdx < maxIdx) loadKB(state.currentProjectId, timeline[curIdx + 1].seq);
+      });
+      $("btn-tl-latest").addEventListener("click", () => {
+        loadKB(state.currentProjectId, null);
+      });
+    } else {
+      tBar.innerHTML = `<div class="empty-hint" style="padding:4px;">暂无图谱变更记录。</div>`;
+    }
 
-  root.innerHTML = `
-    ${bannerHtml}
-    <div class="card">
-      <h3>卡片 1：口径与边界确认卡 <span class="badge badge-blue">${escapeHtml(pkg.card1_scope.research_paradigm)}</span> <span class="badge badge-purple">第 ${pkg.revision_round} 轮校准</span></h3>
-      ${slotsHtml}
-    </div>
+    // Render Proportions Card (Empirical RI 95% HDI vs T1 Dirichlet Prior)
+    const propCard = $("t1-proportions-card");
+    const nodeNameMap = Object.fromEntries(nodes.map((n) => [n.node_id, n.name]));
+    if (empiricalRIs.length) {
+      const sorted = [...empiricalRIs].sort((a, b) => b.mean_ri - a.mean_ri);
+      const maxPct = Math.max(50, ...sorted.map((r) => r.hdi_high * 100));
+      propCard.innerHTML = `
+        <div class="card-header-row">
+          <div>
+            <h3 class="card-title">因素贡献占比（效用相对重要性 RI & 95% HDI）</h3>
+            <p class="card-sub">来自 M4/M5 留出折 MNL/Mixed Logit 实证后验，权威等级高于 T3 文献先验。</p>
+          </div>
+          <span class="badge badge-green">实证确证后验</span>
+        </div>
+        ${sorted
+          .map((r) => {
+            const pct = (r.mean_ri * 100).toFixed(1);
+            const lo = (r.hdi_low * 100).toFixed(1);
+            const hi = (r.hdi_high * 100).toFixed(1);
+            const fillW = Math.min(100, (r.mean_ri * 100 / maxPct) * 100);
+            const loLeft = Math.min(100, (r.hdi_low * 100 / maxPct) * 100);
+            const hiLeft = Math.min(100, (r.hdi_high * 100 / maxPct) * 100);
+            return `
+              <div class="prop-row">
+                <div class="prop-row-head">
+                  <strong>${studyText(r.factor_name)}</strong>
+                  <span><strong>${pct}%</strong> <span style="color:var(--ink-muted);font-size:11.5px;">(95% HDI: ${lo}% – ${hi}%)</span></span>
+                </div>
+                <div class="prop-track">
+                  <div class="prop-fill" style="width:${fillW.toFixed(1)}%;"></div>
+                  <div class="prop-hdi-whisker" style="left:${loLeft.toFixed(1)}%;width:${Math.max(1, hiLeft - loLeft).toFixed(1)}%;"></div>
+                  <div class="prop-hdi-cap-l" style="left:${loLeft.toFixed(1)}%;"></div>
+                  <div class="prop-hdi-cap-r" style="left:${hiLeft.toFixed(1)}%;"></div>
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      `;
+    } else if (kb.t1.active_clusters?.length) {
+      const cl = kb.t1.active_clusters[0];
+      const items = cl.factor_node_ids
+        .map((fid, i) => ({
+          fid,
+          name: nodeNameMap[fid] || fid,
+          prop: cl.posterior_proportions[i] || 0,
+          sd: cl.posterior_sd[i] || 0,
+        }))
+        .sort((a, b) => b.prop - a.prop);
+      propCard.innerHTML = `
+        <div class="card-header-row">
+          <div>
+            <h3 class="card-title">${escapeHtml(cl.name)}</h3>
+            <p class="card-sub">口径：${studyText(cl.operationalization)} · 文献权重 ${cl.w_lit_post.toFixed(2)}（尚待实证更新）</p>
+          </div>
+          <span class="badge badge-purple">T1 文献先验</span>
+        </div>
+        ${items
+          .map((it) => {
+            const pct = (it.prop * 100).toFixed(1);
+            const sdPct = (it.sd * 100).toFixed(1);
+            return `
+              <div class="prop-row">
+                <div class="prop-row-head">
+                  <strong>${studyText(it.name)}</strong>
+                  <span><strong>${pct}%</strong> <span style="color:var(--ink-muted);font-size:11.5px;">± ${sdPct}%</span></span>
+                </div>
+                <div class="prop-track">
+                  <div class="prop-fill prior-only" style="width:${Math.min(100, it.prop * 100 * 1.8).toFixed(1)}%;"></div>
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      `;
+    } else {
+      propCard.innerHTML = `
+        <h3 class="card-title">因素贡献占比分布</h3>
+        <div class="empty-hint">当前研究尚未登记因素占比，点击上方图谱节点查看因果关系。</div>
+      `;
+    }
 
-    <div class="card">
-      <h3>卡片 2：T0 硬核约束与口径卡</h3>
-      ${t0Html}
-    </div>
+    // Render Edge Epistemic Table (clickable rows -> open Inspector)
+    const edgeCard = $("t1-edges-summary-card");
+    const sortedEdges = [...edges].sort((a, b) => b.conflict_score - a.conflict_score || b.opinion_u - a.opinion_u);
+    edgeCard.innerHTML = `
+      <div class="card-header-row">
+        <div>
+          <h3 class="card-title">因果边认知张力排行（主观逻辑 b / d / u）</h3>
+          <p class="card-sub">点击任意一行在右侧查看 rMAP 详情与支撑文献。</p>
+        </div>
+      </div>
+      <table class="clean-table">
+        <thead>
+          <tr><th>关系边</th><th>端点</th><th>主观逻辑 (b / d / u)</th><th>冲突 c</th></tr>
+        </thead>
+        <tbody>
+          ${
+            sortedEdges
+              .map((e) => {
+                const sn = nodeNameMap[e.source_id] || e.source_id;
+                const tn = nodeNameMap[e.target_id] || e.target_id;
+                return `
+                  <tr class="clickable-row" data-edge-id="${escapeHtml(e.edge_id)}">
+                    <td><strong>${studyText(sn)}</strong> → ${studyText(tn)}</td>
+                    <td><span class="badge badge-slate mono">${escapeHtml(e.pag_endpoint)}</span></td>
+                    <td style="min-width:130px;">
+                      <div class="sl-bar" title="b=${e.opinion_b.toFixed(2)}, d=${e.opinion_d.toFixed(2)}, u=${e.opinion_u.toFixed(2)}">
+                        <div class="sl-b" style="width:${(e.opinion_b * 100).toFixed(1)}%"></div>
+                        <div class="sl-d" style="width:${(e.opinion_d * 100).toFixed(1)}%"></div>
+                        <div class="sl-u" style="width:${(e.opinion_u * 100).toFixed(1)}%"></div>
+                      </div>
+                      <div style="font-size:11px;color:var(--ink-muted);margin-top:2px;">
+                        b=${e.opinion_b.toFixed(2)} · u=${e.opinion_u.toFixed(2)}
+                      </div>
+                    </td>
+                    <td><span class="badge ${e.conflict_score >= 0.3 ? "badge-amber" : "badge-slate"}">${e.conflict_score.toFixed(2)}</span></td>
+                  </tr>
+                `;
+              })
+              .join("") || `<tr><td colspan="4" class="empty-hint">暂无活跃因果边</td></tr>`
+          }
+        </tbody>
+      </table>
+    `;
+    edgeCard.querySelectorAll("tr[data-edge-id]").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        state.selectedElement = { type: "edge", id: tr.dataset.edgeId };
+        renderT1GraphAndStats(kb);
+        setDrawerTab("inspector", true);
+        renderInspector();
+      });
+    });
+  }
 
-    <div class="card">
-      <h3>卡片 3：T1 初始因素图谱与无知/冲突热力图（全边强守 u ≥ 0.50，禁写确定因果 -&gt;）</h3>
-      <div class="mermaid-box"><div class="mermaid" id="m0-mermaid">${escapeHtml(pkg.card3_t1.mermaid_graph)}</div></div>
+  // -------------------- T0 HARD CORE PANEL --------------------
+  function renderT0Panel(kb) {
+    const t0 = kb.t0;
+    const scope = t0.scope || {};
+    const charter = t0.charter;
+    const panel = $("kb-panel-t0");
+    panel.innerHTML = `
+      <div class="surface-card" style="border-left:4px solid var(--t0);">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">研究假定与章程</h2>
+            <p class="card-sub">确认章程后，后续的候选和实验沿用这些研究边界。</p>
+          </div>
+          <span class="badge ${t0.locked ? "badge-green" : "badge-amber"}">
+            ${t0.locked ? "已冻结" : "待确认草案"}
+          </span>
+        </div>
+        ${
+          charter
+            ? `<div class="prose-box" style="margin-bottom:12px;">
+                <div><strong>冻结时间：</strong>${escapeHtml(charter.locked_at)} · <strong>关联数据：</strong>${(charter.attached_dataset_ids || []).map(id => studyText(id, "研究数据")).join("、") || "无"}</div>
+              </div>`
+            : `<div class="row" style="margin-bottom:12px;">
+                <span style="color:var(--amber);font-size:13px;">当前 T0 仍为冷启动草案，尚未解锁内环实证探索。</span>
+                <button class="btn btn-primary btn-sm" id="btn-t0-goto-hag">前往 HAG 人机校准 →</button>
+              </div>`
+        }
+        <div class="grid-3">
+          <div class="surface-card" style="margin:0;background:var(--bg-subtle);">
+            <div class="inspector-label">目标人群 (Population)</div>
+            <strong>${studyText(scope.population || "未指定")}</strong>
+          </div>
+          <div class="surface-card" style="margin:0;background:var(--bg-subtle);">
+            <div class="inspector-label">研究场景 (Scenario)</div>
+            <strong>${studyText(scope.scenario || "未指定")}</strong>
+          </div>
+          <div class="surface-card" style="margin:0;background:var(--bg-subtle);">
+            <div class="inspector-label">地域与时间窗口</div>
+            <strong>${escapeHtml(scope.region || "未指定")} · ${escapeHtml(scope.time_window || "2024-2026")}</strong>
+          </div>
+        </div>
+      </div>
+
+      <div class="split-2col">
+        <div class="surface-card">
+          <h3 class="card-title">数学与领域公理 (${(t0.axioms || []).length})</h3>
+          ${
+            (t0.axioms || [])
+              .map(
+                (a) => `
+              <div class="lit-card" style="margin-bottom:8px;">
+                <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                  <strong>${studyText(a.name)}</strong>
+                  <span class="badge ${a.status === "LOCKED" ? "badge-green" : "badge-amber"}">${studyText(a.status)}</span>
+                </div>
+                <div class="scientific-formula formula-axiom">${ResearchMath.render(a.expression, escapeHtml)}</div>
+                <div style="font-size:12.5px;color:var(--ink-muted);">${studyText(a.description)}</div>
+              </div>
+            `
+              )
+              .join("") || `<div class="empty-hint">暂无公理</div>`
+          }
+        </div>
+        <div class="surface-card">
+          <h3 class="card-title">指标操作化定义 (${(t0.definitions || []).length})</h3>
+          ${
+            (t0.definitions || [])
+              .map(
+                (d) => `
+              <div class="lit-card" style="margin-bottom:8px;">
+                <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                  <strong>${studyText(d.target_construct)}</strong>
+                  <span class="badge badge-blue">${studyText(d.empirical_channel)}</span>
+                </div>
+                <div style="font-size:13px;font-weight:600;margin-bottom:4px;">${studyText(d.metric_name)}</div>
+                <div class="scientific-formula">${ResearchMath.render(d.mathematical_formula, escapeHtml)}</div>
+              </div>
+            `
+              )
+              .join("") || `<div class="empty-hint">暂无操作化定义</div>`
+          }
+        </div>
+      </div>
+    `;
+    const btn = $("btn-t0-goto-hag");
+    if (btn) btn.addEventListener("click", () => setView("hag"));
+  }
+
+  // -------------------- T2 HYPOTHESES, CONFLICTS & ANOMALIES --------------------
+  function renderT2Panel(kb) {
+    const conflicts = kb.t2.conflicts || [];
+    const hsets = kb.t2.hypothesis_sets || [];
+    const anomalies = kb.t2.anomalies || [];
+    const routes = kb.t2.route_drafts || [];
+
+    const panel = $("kb-panel-t2");
+    panel.innerHTML = `
       ${
-        !isLocked
-          ? `<div class="route-box">
-              <div class="row">
-                <strong>变量编辑（先在下方勾选要合并的变量）：</strong>
-                <input type="text" id="merge-new-id" placeholder="新ID (如 total_cost)" style="width:160px;" />
-                <input type="text" id="merge-new-name" placeholder="新名称 (如 综合费用)" style="width:160px;" />
-                <button class="btn btn-sm btn-primary" onclick="queueMerge()">合并勾选变量</button>
-                <span style="color:var(--border);">|</span>
-                <input type="text" id="add-var-id" placeholder="新增变量ID (如 soc_urgency)" style="width:170px;" />
-                <input type="text" id="add-var-name" placeholder="新增变量名称" style="width:150px;" />
-                <button class="btn btn-sm" onclick="queueAddVar()">+ 新增变量</button>
+        anomalies.length
+          ? `<div class="surface-card" style="border-left:4px solid var(--red);background:var(--red-soft);">
+              <h3 class="card-title" style="color:var(--red);">残差异常 (${anomalies.length})</h3>
+              ${anomalies
+                .map(
+                  (a) => `
+                <div class="lit-card" style="margin-bottom:8px;">
+                  <div class="row" style="justify-content:space-between;">
+                    <strong>残差异常 · ${studyText(a.hypothesis_set_id, "候选组")}</strong>
+                    <span class="badge badge-red">PPC p=${a.ppc_pvalue.toFixed(4)} · 冲突贝叶斯因子 ${a.bf_conflict.toFixed(2)}</span>
+                  </div>
+                  <div style="font-size:13px;margin-top:4px;">${studyText(a.description)}</div>
+                </div>
+              `
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      <div class="surface-card">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">文献定量分歧池 (${conflicts.length})</h2>
+            <p class="card-sub">不同文献对同一影响因素的占比估计极差 &gt; 15% 时自动检出，揭示潜在调节变量/混杂因子。</p>
+          </div>
+        </div>
+        ${
+          conflicts
+            .map((c) => {
+              const lo = (c.min_estimate ?? 0) * 100;
+              const hi = (c.max_estimate ?? 0) * 100;
+              return `
+                <div class="conflict-card">
+                  <div class="row" style="justify-content:space-between;">
+                    <strong>${studyText(c.factor_or_edge)}</strong>
+                    <span class="badge badge-amber">估计区间 ${lo.toFixed(1)}% – ${hi.toFixed(1)}%（极差 ${((c.spread || 0) * 100).toFixed(1)}%）</span>
+                  </div>
+                  <div style="font-size:13px;margin-top:4px;">${studyText(c.summary)}</div>
+                  <div class="range-bar-wrap">
+                    <div class="range-bar-span" style="left:${Math.min(95, lo)}%;width:${Math.max(4, hi - lo)}%;"></div>
+                  </div>
+                  <div class="row" style="margin-top:6px;font-size:12px;">
+                    <span style="color:var(--ink-muted);">疑似调节/混杂因子：</span>
+                    ${(c.suspected_moderators || []).map((m) => `<span class="badge badge-purple">${studyText(m)}</span>`).join("") || `<span class="badge badge-slate">待排查</span>`}
+                  </div>
+                </div>
+              `;
+            })
+            .join("") || `<div class="empty-hint">暂未检出跨文献显著分歧。</div>`
+        }
+      </div>
+
+      <div class="surface-card">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">已预注册的候选组 (${hsets.length})</h2>
+            <p class="card-sub">每轮实验前强制锁定独立正权重零假设 H0 + ≥2 个互斥机理，M5 审计评分仅追加不覆盖。</p>
+          </div>
+          ${!hsets.length ? `<button class="btn btn-primary btn-sm" id="btn-t2-goto-disc">前往 M1–M5 生成假设 →</button>` : ""}
+        </div>
+        ${
+          hsets
+            .slice()
+            .reverse()
+            .map((hs) => {
+              const lastScore = (hs.audit_scores || []).slice(-1)[0];
+              return `
+                <div class="lit-card" style="border-left:3px solid var(--t2);margin-bottom:12px;">
+                  <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+                    <div>
+                      <strong>${studyText(hs.hypothesis_set_id)}</strong>
+                      <span class="badge badge-blue" style="margin-left:6px;">${studyText(hs.paradigm)}</span>
+                      ${hs.supersedes_id ? `<span class="badge badge-slate" style="margin-left:4px;">修订自${studyText(hs.supersedes_id, "前一组候选")}</span>` : ""}
+                    </div>
+                    <span class="badge badge-green">已登记</span>
+                  </div>
+                  <table class="clean-table">
+                    <thead><tr><th>候选</th><th>角色</th><th>机理摘要与证伪预测</th><th>先验 P(H)</th><th>最新后验 P(H|D)</th></tr></thead>
+                    <tbody>
+                      ${hs.competing_hypotheses
+                        .map((h, index) => {
+                          const postP = lastScore?.posterior_probs?.[h.hid];
+                          return `
+                            <tr>
+                              <td class="mono"><strong>${escapeHtml(ResearchLabels.candidate(h, index))}</strong></td>
+                              <td><span class="badge ${h.role === "NULL_BASELINE" ? "badge-slate" : "badge-teal"}">${h.role === "NULL_BASELINE" ? "零假设 H0" : "竞争机理"}</span></td>
+                              <td>
+                                <div>${studyText(h.summary)}</div>
+                                ${(h.falsifiable_predictions || [])
+                                  .map((fp) => `<div style="font-size:11.5px;color:var(--ink-muted);margin-top:2px;">证伪判据 [${studyText(fp.metric)}]：${studyText(fp.severe_falsification_rule)}</div>`)
+                                  .join("")}
+                              </td>
+                              <td><strong>${(h.prior_weight * 100).toFixed(1)}%</strong></td>
+                              <td>${postP !== undefined ? `<strong style="color:var(--primary);">${(postP * 100).toFixed(1)}%</strong>` : `<span style="color:var(--ink-muted);">待实证</span>`}</td>
+                            </tr>
+                          `;
+                        })
+                        .join("")}
+                    </tbody>
+                  </table>
+                </div>
+              `;
+            })
+            .join("") || `<div class="empty-hint">尚未进入 M2 预注册阶段。</div>`
+        }
+      </div>
+
+      ${
+        routes.length
+          ? `<div class="surface-card">
+              <h3 class="card-title">M0 候选实证建模路线草案 (${routes.length})</h3>
+              <div class="split-2col">
+                ${routes
+                  .map(
+                    (r) => `
+                  <div class="lit-card" style="margin:0;">
+                    <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                      <strong>${studyText(r.title)}</strong>
+                      <span class="badge badge-blue">${studyText(r.required_channel)}</span>
+                    </div>
+                    <div style="font-size:12.5px;color:var(--ink-secondary);margin-bottom:6px;">${studyText(r.description)}</div>
+                    <div style="font-size:11.5px;color:var(--green);">优点：${studyText((r.pros || []).join("；"))}</div>
+                    <div style="font-size:11.5px;color:var(--amber);">局限：${studyText((r.cons || []).join("；"))}</div>
+                  </div>
+                `
+                  )
+                  .join("")}
               </div>
             </div>`
           : ""
       }
-      <div class="grid-2">
-        <div>
-          <h4>候选变量节点</h4>
-          <table><thead><tr><th>选</th><th>ID</th><th>名称</th><th>角色</th><th>来源</th><th>操作</th></tr></thead><tbody>${nodeRows}</tbody></table>
+    `;
+    const btn = $("btn-t2-goto-disc");
+    if (btn) btn.addEventListener("click", () => setView("discovery"));
+  }
+
+  // -------------------- T3 COLD LITERATURE POOL + HIPPORAG-2 + VAULT --------------------
+  function renderT3Panel(kb) {
+    const allSources = kb.t3.sources || [];
+    const pubDs = kb.t3.public_datasets || [];
+    const vault = kb.vault || [];
+    const panel = $("kb-panel-t3");
+
+    const filteredSources = allSources.filter((s) => {
+      const isBanned = (s.tags || []).includes("BANNED_BY_HUMAN");
+      if (state.t3GradeFilter === "BANNED") return isBanned;
+      if (isBanned && state.t3GradeFilter !== "ALL") return false;
+      if (state.t3GradeFilter === "ALL") return true;
+      return s.grade === state.t3GradeFilter;
+    });
+
+    panel.innerHTML = `
+      <div class="surface-card">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">检索文献证据</h2>
+            <p class="card-sub">输入研究概念、变量或争议点，查看相关文献及证据。</p>
+          </div>
         </div>
-        <div>
-          <h4>骨架边热力图（PAG 端点 / 无知度 u / 冲突度）</h4>
-          <table><thead><tr><th>边</th><th>端点</th><th>无知度 u</th><th>冲突</th><th>文献权重</th></tr></thead><tbody>${edgeRows}</tbody></table>
+        <div class="t3-search-bar">
+          <input type="text" id="t3-recall-query" placeholder="例如：网约车 电价 异质性 排队时间 低温…" />
+          <button class="btn btn-primary" id="btn-t3-recall">查找文献</button>
+          ${state.t3RecallHits ? `<button class="btn btn-ghost" id="btn-t3-clear-recall">清除结果</button>` : ""}
+        </div>
+        <div id="t3-recall-results">
+          ${
+            state.t3RecallHits
+              ? state.t3RecallHits
+                  .map(
+                    (h, idx) => `
+                  <div class="lit-card" style="border-left:3px solid var(--t3);background:var(--t3-soft);">
+                    <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                      <div>
+                        <span class="badge badge-purple">#${idx + 1} 综合分 ${h.score.toFixed(3)}</span>
+                        <strong style="margin-left:6px;">${escapeHtml(h.source.title)}</strong>
+                        <span style="color:var(--ink-muted);font-size:12px;">(${h.source.pub_year})</span>
+                      </div>
+                      <div class="row" style="gap:4px;">
+                        <span class="badge badge-blue">PPR ${(h.score_breakdown?.ppr || 0).toFixed(2)}</span>
+                        <span class="badge badge-teal">Lex ${(h.score_breakdown?.lexical || 0).toFixed(2)}</span>
+                        <span class="badge badge-slate">ESS ${h.source.ess_single.toFixed(2)}</span>
+                      </div>
+                    </div>
+                    <div>
+                      ${(h.matched_triples || [])
+                        .map(
+                          (t) =>
+                            `<span class="triple-chip">${studyText(t.subject)} <strong>${studyText(t.predicate)}</strong> ${studyText(t.obj)}${t.quantitative_value !== null && t.quantitative_value !== undefined ? ` = <strong>${t.quantitative_value}</strong>` : ""}</span>`
+                        )
+                        .join("")}
+                    </div>
+                  </div>
+                `
+                  )
+                  .join("")
+              : ""
+          }
         </div>
       </div>
-    </div>
 
-    <div class="card">
-      <h3>卡片 4：T2 文献分歧与可选实证路线卡（M0 严禁锁预注册哈希）</h3>
-      <div class="grid-2">
-        <div><h4>识别到的关键文献分歧</h4>${conflictsHtml}</div>
-        <div><h4>可选实证建模路线草案</h4>${routesHtml}</div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h3>卡片 5：T3 信源分级清单与只读私有数据上传（有效信源：${pkg.card5_t3.total_active_sources}）</h3>
-      <table><thead><tr><th>剔除</th><th>Source ID</th><th>标题</th><th>GRADE</th><th>ESS</th><th>核验</th></tr></thead><tbody>${sourceRows}</tbody></table>
-      <div style="margin-top:14px;">
-        <h4>上传自有调研/订单数据至只读数据卷（自动计算 SHA-256 与列剖面）</h4>
-        ${
-          !isLocked
-            ? `<div class="row" style="margin-bottom:10px;">
-                <input type="file" id="vault-file-input" accept=".csv,.json" style="width:320px;" />
-                <button class="btn btn-sm btn-primary" onclick="uploadVaultFile()">📤 上传挂载至只读卷</button>
-              </div>`
-            : ""
-        }
-        ${vaultListHtml}
-      </div>
-    </div>
-    ${footerHtml}
-  `;
-
-  // Sync radio buttons to custom input boxes
-  root.querySelectorAll('input[type="radio"]').forEach((radio) => {
-    radio.addEventListener("change", () => {
-      const slotId = radio.name.replace("slot-", "");
-      const inp = root.querySelector(`.slot-custom[data-slot="${slotId}"]`);
-      if (inp) inp.value = radio.value;
-    });
-  });
-
-  root.querySelectorAll(".chk-ban-src").forEach((chk) => {
-    chk.addEventListener("change", () => {
-      if (chk.checked) appState.pendingBanIds.add(chk.value);
-      else appState.pendingBanIds.delete(chk.value);
-      updatePendingSummary();
-    });
-  });
-
-  updatePendingSummary();
-
-  if (window.mermaid) {
-    try {
-      await window.mermaid.run({ nodes: [document.getElementById("m0-mermaid")] });
-    } catch (_) {}
-  }
-}
-
-function updatePendingSummary() {
-  const el = document.getElementById("hag-pending-summary");
-  if (!el) return;
-  const parts = [];
-  if (appState.pendingMerges.length)
-    parts.push(`待合并：${appState.pendingMerges.map((m) => `${m.source_node_ids.join("+")}→${m.new_name}`).join("；")}`);
-  if (appState.pendingAddVars.length)
-    parts.push(`待新增：${appState.pendingAddVars.map((v) => v.name).join("、")}`);
-  if (appState.pendingRemoveIds.size)
-    parts.push(`待删除：${Array.from(appState.pendingRemoveIds).join("、")}`);
-  if (appState.pendingBanIds.size)
-    parts.push(`待剔除信源：${appState.pendingBanIds.size} 条`);
-  el.textContent = parts.length ? "已暂存校准操作 → " + parts.join(" | ") : "提示：确认上方 5 张卡片后，点击 REVISE / APPROVE / STOP 提交。";
-}
-
-window.queueMerge = function () {
-  const checked = Array.from(document.querySelectorAll(".chk-merge-node:checked")).map((c) => c.value);
-  const newId = document.getElementById("merge-new-id").value.trim();
-  const newName = document.getElementById("merge-new-name").value.trim();
-  if (checked.length < 2) return toast("请至少勾选 2 个要合并的变量", true);
-  if (!newId || !newName) return toast("请填写合并后的新变量 ID 和名称", true);
-  appState.pendingMerges.push({ source_node_ids: checked, new_node_id: newId, new_name: newName, description: `合并自 ${checked.join(", ")}` });
-  document.getElementById("merge-new-id").value = "";
-  document.getElementById("merge-new-name").value = "";
-  updatePendingSummary();
-  toast(`已添加合并指令：${checked.join(" + ")} → ${newName}`);
-};
-
-window.queueAddVar = function () {
-  const nid = document.getElementById("add-var-id").value.trim();
-  const nname = document.getElementById("add-var-name").value.trim();
-  if (!nid || !nname) return toast("请填写新增变量的 ID 与名称", true);
-  appState.pendingAddVars.push({ node_id: nid, name: nname, role: "observable", origin: "HUMAN_HAG" });
-  document.getElementById("add-var-id").value = "";
-  document.getElementById("add-var-name").value = "";
-  updatePendingSummary();
-  toast(`已暂存新增变量：${nname}`);
-};
-
-window.toggleRemoveVar = function (nid) {
-  if (appState.pendingRemoveIds.has(nid)) appState.pendingRemoveIds.delete(nid);
-  else appState.pendingRemoveIds.add(nid);
-  renderM0Workspace();
-};
-
-window.uploadVaultFile = async function () {
-  const inp = document.getElementById("vault-file-input");
-  if (!inp.files || !inp.files.length) return toast("请先选择 CSV 或 JSON 文件", true);
-  const fd = new FormData();
-  fd.append("file", inp.files[0]);
-  try {
-    const resp = await fetch(`/api/projects/${encodeURIComponent(appState.currentProjectId)}/vault/upload`, {
-      method: "POST",
-      body: fd,
-    });
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.detail || "上传失败");
-    toast(`已挂载只读数据卷：${data.entry.original_filename}（${data.entry.row_count ?? "?"} 行）`);
-    await loadProjectM0(appState.currentProjectId);
-  } catch (err) {
-    toast(err.message, true);
-  }
-};
-
-window.submitHAG = async function (decision) {
-  const selectedSlots = {};
-  document.querySelectorAll(".slot-custom").forEach((inp) => {
-    if (inp.value.trim()) selectedSlots[inp.dataset.slot] = inp.value.trim();
-  });
-  const deltaRaw = (document.getElementById("hag-delta-queries")?.value || "").trim();
-  const deltaQueries = deltaRaw ? deltaRaw.split(/[;；]/).map((s) => s.trim()).filter(Boolean) : [];
-
-  const patch = {
-    decision,
-    selected_slots: selectedSlots,
-    add_variables: appState.pendingAddVars,
-    remove_variable_ids: Array.from(appState.pendingRemoveIds),
-    merge_instructions: appState.pendingMerges,
-    ban_source_ids: Array.from(appState.pendingBanIds),
-    delta_search_queries: deltaQueries,
-  };
-
-  try {
-    const res = await apiJson(`/api/projects/${encodeURIComponent(appState.currentProjectId)}/m0/feedback`, {
-      method: "POST",
-      body: JSON.stringify({ patch, demo_mode: !!appState.currentM0.demo_mode }),
-    });
-    resetPendingEdits();
-    appState.currentM0 = { ...res, demo_mode: appState.currentM0.demo_mode };
-    await refreshProjects(appState.currentProjectId);
-    await renderM0Workspace();
-    toast(`HAG 操作 ${decision} 执行完成！`);
-  } catch (err) {
-    toast(err.message, true);
-  }
-};
-
-// ============================================================
-// TAB 3: M1 Problem Framing & Local Subgraph Activation
-// ============================================================
-document.getElementById("btn-load-m1").addEventListener("click", () => {
-  const pid = document.getElementById("m1-project-selector").value;
-  if (pid) loadM1Workbench(pid);
-});
-
-document.getElementById("m1-project-selector").addEventListener("change", (e) => {
-  if (e.target.value) {
-    appState.currentProjectId = e.target.value;
-    loadM1Workbench(e.target.value);
-  }
-});
-
-document.getElementById("m1-entry-reason").addEventListener("change", () => {
-  const pid = document.getElementById("m1-project-selector").value;
-  if (pid) loadM1Workbench(pid);
-});
-
-document.getElementById("btn-run-m1").addEventListener("click", async () => {
-  const pid = document.getElementById("m1-project-selector").value;
-  if (!pid) return toast("请先选择一个已完成 M0 冻结的项目", true);
-  const btn = document.getElementById("btn-run-m1");
-  btn.disabled = true;
-  btn.textContent = "⏳ 正在执行 M1 张力评分、稀疏唤醒 T3 与问题界定...";
-  try {
-    const entryReason = document.getElementById("m1-entry-reason").value;
-    const infeasRaw = document.getElementById("m1-infeasible-channels").value.trim();
-    const infeasibleChannels = infeasRaw ? infeasRaw.split(/[,，]/).map((s) => s.trim()).filter(Boolean) : [];
-    const topK = Number(document.getElementById("m1-top-k").value || 4);
-    const res = await apiJson(`/api/projects/${encodeURIComponent(pid)}/m1/frame`, {
-      method: "POST",
-      body: JSON.stringify({
-        entry_reason: entryReason,
-        infeasible_channels: infeasibleChannels,
-        t3_top_k: topK,
-      }),
-    });
-    toast(`M1 问题界定完成！生成 ${res.objective.objective_id}`);
-    await loadM1Workbench(pid);
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "🎯 执行 M1 问题界定";
-  }
-});
-
-async function loadM1Workbench(projectId) {
-  const entryReason = document.getElementById("m1-entry-reason").value || "NORMAL_ADVANCE";
-  const root = document.getElementById("m1-workspace");
-  try {
-    const data = await apiJson(
-      `/api/projects/${encodeURIComponent(projectId)}/m1/candidates?entry_reason=${encodeURIComponent(entryReason)}`
-    );
-    if (!data.charter_locked) {
-      root.innerHTML = `
-        <div class="card" style="border-color: var(--amber);">
-          <h3 style="color: var(--amber);">🔒 M1 门控拦截：T0 ResearchProgramCharter 尚未锁定</h3>
-          <p>${escapeHtml(data.lock_error || "请先回到 M0 完成人机校准并点击 APPROVE 冻结 KB_v0。")}</p>
-          <button class="btn btn-primary btn-sm" onclick="switchTab('m0')">返回 M0 完成校准</button>
-        </div>`;
-      return;
-    }
-
-    const candRows = data.candidates
-      .map(
-        (c, i) => `
-        <tr>
-          <td>${i === 0 ? "★ " : ""}<span class="mono">${escapeHtml(c.subgraph_id)}</span></td>
-          <td>${escapeHtml(c.title)}</td>
-          <td><span class="badge badge-blue">${escapeHtml(c.kind)}</span></td>
-          <td><span class="badge badge-purple">${escapeHtml(c.trigger_mode)}</span></td>
-          <td>${c.tension.mean_u.toFixed(2)}</td>
-          <td>${c.tension.mean_conflict.toFixed(2)}</td>
-          <td>${c.tension.has_anomaly ? '<span class="badge badge-red">YES</span>' : "no"}</td>
-          <td>${c.tension.n_stagnant}</td>
-          <td><strong style="color:var(--green);">${c.tension.priority_score.toFixed(4)}</strong></td>
-        </tr>`
-      )
-      .join("");
-
-    const latestObj = data.objectives.length ? data.objectives[data.objectives.length - 1] : null;
-    let objHtml = `<div class="card"><p class="section-sub">尚未生成 InquiryObjective。点击上方「🎯 执行 M1 问题界定」即可基于最高认知张力子图生成标准 M1→M2 交付对象。</p></div>`;
-
-    if (latestObj) {
-      const alertHtml = latestObj.t0_review_alert
-        ? `<div class="conflict-box"><strong>🚨 T0 硬核复核警报（T0_REVIEW_ALERT）</strong><div>${escapeHtml(latestObj.t0_review_reason || "")}</div></div>`
-        : "";
-      const dataReqHtml = latestObj.human_data_request
-        ? `<div class="conflict-box" style="border-color:var(--amber);background:rgba(251,191,36,0.08);"><strong>⚠️ 实证通道耗尽：请求人类补充数据</strong><div>${escapeHtml(latestObj.human_data_request.requested_data_description)}</div></div>`
-        : "";
-      const briefsHtml = latestObj.t3_evidence_briefs.length
-        ? latestObj.t3_evidence_briefs
+      <div class="surface-card">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">分级文献库 (${allSources.length} 篇 · 单源 ESS 上限 2.0)</h2>
+            <p class="card-sub">可以按证据等级筛选文献，或将不适用的文献移出后续检索。</p>
+          </div>
+        </div>
+        <div class="filter-pills" id="t3-grade-filters">
+          ${[
+            ["ALL", `全部 (${allSources.length})`],
+            ["SYSTEMATIC_REVIEW_RCT_DCE", "顶刊综述/RCT/DCE"],
+            ["LARGE_OBSERVATIONAL_ECONOMETRIC", "大样本计量"],
+            ["SURVEY_INDUSTRY_REPORT", "行业报告/问卷"],
+            ["MEDIA_OPINION", "媒体/观点"],
+            ["BANNED", "已人工屏蔽"],
+          ]
             .map(
-              (b) => `
-              <div class="route-box">
-                <strong>[${escapeHtml(b.source_id)}] ${escapeHtml(b.title)}</strong> (${b.pub_year})
-                <span class="badge badge-blue">${escapeHtml(b.grade)}</span>
-                <span class="badge badge-purple mono">PPR=${b.ppr_score.toFixed(2)} · ESS=${b.ess_single.toFixed(2)}</span>
-                <div style="font-size:12px;color:var(--muted);margin-top:4px;">${escapeHtml((b.matched_triples || []).join(" | "))}</div>
-              </div>`
+              ([k, lbl]) =>
+                `<button class="filter-pill ${state.t3GradeFilter === k ? "active" : ""}" data-grade="${k}">${lbl}</button>`
             )
-            .join("")
-        : `<p class="section-sub">${escapeHtml(latestObj.t3_awakening.reason)}</p>`;
-
-      objHtml = `
-        <div class="card" style="border-color: var(--primary);">
-          <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-            <h3 style="margin:0;">📦 最新交付给 M2 的 InquiryObjective · <span class="mono">${escapeHtml(latestObj.objective_id)}</span></h3>
-            <div class="row">
-              <span class="badge badge-blue">第 ${latestObj.round_index} 轮</span>
-              <span class="badge badge-green">${escapeHtml(latestObj.convergence_track)}</span>
-              <span class="badge badge-purple">${escapeHtml(latestObj.entry_reason)}</span>
-              <button class="btn btn-primary btn-sm" onclick="switchTab('m2')">➡️ 进入 M2 预注册假设</button>
-            </div>
-          </div>
-          ${alertHtml}
-          ${dataReqHtml}
-          <div class="route-box">
-            <strong>本轮科学子问题（Problem Statement）：</strong>
-            <div style="margin-top:4px;font-size:14px;color:#fff;">${escapeHtml(latestObj.problem_statement)}</div>
-            <div style="margin-top:6px;font-size:12px;color:var(--muted);">立题依据：${escapeHtml(latestObj.framing_rationale)}</div>
-          </div>
-          <div class="grid-2" style="margin-top:10px;">
-            <div>
-              <h4>最小充分子图（经防幻觉校验）</h4>
-              <div class="mermaid-box"><div class="mermaid" id="m1-mermaid">${escapeHtml(latestObj.minimal_subgraph_mermaid)}</div></div>
-              <div class="mono" style="color:var(--muted);">
-                节点: [${escapeHtml(latestObj.minimal_sufficient_node_ids.join(", "))}]<br/>
-                疑似调节/混杂线索: [${escapeHtml((latestObj.suspected_latent_moderators || []).join(", ") || "无")}]<br/>
-                授权通道: [${escapeHtml((latestObj.allowed_empirical_channels || []).join(", ") || "无")}] · 推荐: <strong>${escapeHtml(latestObj.recommended_channel || "需人工补充")}</strong><br/>
-                Objective Hash: ${escapeHtml(latestObj.objective_hash)}
-              </div>
-            </div>
-            <div>
-              <h4>按需稀疏唤醒的 T3 证据卡片（硬限 3–5 条，实召 ${latestObj.t3_evidence_briefs.length} 条）</h4>
-              <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">${escapeHtml(latestObj.t3_awakening.reason)}</div>
-              ${briefsHtml}
-            </div>
-          </div>
-        </div>`;
-    }
-
-    root.innerHTML = `
-      <div class="card">
-        <h3>📊 候选局部子图认知张力排行榜（确定性 Priority(g)）</h3>
-        <table>
-          <thead><tr><th>Subgraph ID</th><th>标题</th><th>类型</th><th>触发模式</th><th>ū</th><th>Conflict</th><th>Anom</th><th>Stag</th><th>Priority(g)</th></tr></thead>
-          <tbody>${candRows}</tbody>
-        </table>
+            .join("")}
+        </div>
+        <div id="t3-source-list">
+          ${
+            filteredSources
+              .map((s) => {
+                const gm = GRADE_LABELS[s.grade] || { text: s.grade, cls: "badge-slate" };
+                const isBanned = (s.tags || []).includes("BANNED_BY_HUMAN");
+                const isConflict = (s.tags || []).includes("CONFLICTS_WITH_LOCAL_DOMAIN");
+                const hl = state.t3HighlightId === s.source_id ? "highlighted" : "";
+                return `
+                  <div class="lit-card ${isBanned ? "banned" : ""} ${hl}" id="lit-${escapeHtml(s.source_id)}">
+                    <div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:6px;">
+                      <div style="flex:1;min-width:220px;">
+                        <div class="lit-title">${escapeHtml(s.title)}</div>
+                        <div style="font-size:12px;color:var(--ink-muted);">
+                          ${s.pub_year} · ${escapeHtml(s.venue || "外部来源")}
+                          ${s.sample_size ? ` · 样本量 N=${s.sample_size}` : ""}
+                          ${s.doi ? ` · DOI: ${escapeHtml(s.doi)}` : ""}
+                        </div>
+                      </div>
+                      <div class="row" style="gap:5px;">
+                        <span class="badge ${gm.cls}">${gm.text}</span>
+                        <span class="badge badge-slate">ESS ${s.ess_single.toFixed(2)}/2.0</span>
+                        ${isConflict ? `<span class="badge badge-red">与本域实证冲突</span>` : ""}
+                        ${
+                          isBanned
+                            ? `<span class="badge badge-red">已屏蔽</span>`
+                            : `<button class="btn btn-red btn-sm btn-ban-source" data-sid="${escapeHtml(s.source_id)}">屏蔽信源</button>`
+                        }
+                      </div>
+                    </div>
+                    ${s.abstract_summary ? `<div style="font-size:12.5px;color:var(--ink-secondary);margin-bottom:6px;">${escapeHtml(s.abstract_summary)}</div>` : ""}
+                    <div>
+                      ${(s.triples || [])
+                        .map(
+                          (t) =>
+                            `<span class="triple-chip">${studyText(t.subject)} · ${studyText(t.predicate)} · ${studyText(t.obj)}${t.quantitative_value !== null && t.quantitative_value !== undefined ? ` (<strong>${t.quantitative_value}</strong>)` : ""}</span>`
+                        )
+                        .join("")}
+                    </div>
+                  </div>
+                `;
+              })
+              .join("") || `<div class="empty-hint">该筛选条件下暂无文献。</div>`
+          }
+        </div>
       </div>
-      ${objHtml}
+
+      <div class="split-2col">
+        <div class="surface-card">
+          <div class="card-header-row">
+            <div>
+              <h3 class="card-title">只读私有数据卷 (${vault.length})</h3>
+              <p class="card-sub">上传你的调研/订单 CSV，自动计算 SHA-256 指纹供 M4 读取实证数据。</p>
+            </div>
+          </div>
+          <div class="row" style="margin-bottom:12px;">
+            <input type="file" id="t3-vault-file" accept=".csv,.json" style="flex:1;" />
+            <button class="btn btn-primary btn-sm" id="btn-t3-upload-vault">上传至只读数据卷</button>
+          </div>
+          ${
+            vault
+              .map(
+                (v) => `
+              <div class="lit-card" style="margin-bottom:8px;">
+                <div class="row" style="justify-content:space-between;">
+                  <strong>📄 ${escapeHtml(v.original_filename)}</strong>
+                  <span class="badge badge-green">${v.row_count ?? "?"} 行 · ${(v.columns || []).length} 列</span>
+                </div>
+                <div style="font-size:11.5px;color:var(--ink-secondary);margin-top:3px;">字段：${escapeHtml((v.columns || []).join(", "))}</div>
+              </div>
+            `
+              )
+              .join("") || `<div class="empty-hint">暂未挂载私有数据文件。</div>`
+          }
+        </div>
+
+        <div class="surface-card">
+          <h3 class="card-title">公开数据集索引 (${pubDs.length})</h3>
+          ${
+            pubDs
+              .map(
+                (d) => `
+              <div class="lit-card" style="margin-bottom:8px;">
+                <strong>${escapeHtml(d.name)}</strong>
+                <div style="font-size:12.5px;color:var(--ink-secondary);margin:3px 0;">${escapeHtml(d.description)}</div>
+                <div style="font-size:11.5px;color:var(--ink-muted);">变量：${escapeHtml((d.variables || []).join(", ") || "未标注")}</div>
+              </div>
+            `
+              )
+              .join("") || `<div class="empty-hint">暂无公开数据集索引。</div>`
+          }
+        </div>
+      </div>
     `;
 
-    if (window.mermaid && document.getElementById("m1-mermaid")) {
+    // Bind T3 interactions
+    $("btn-t3-recall").addEventListener("click", async () => {
+      const q = $("t3-recall-query").value.trim();
+      if (!q) return toast("请输入检索词", true);
       try {
-        await window.mermaid.run({ nodes: [document.getElementById("m1-mermaid")] });
-      } catch (_) {}
-    }
-  } catch (err) {
-    root.innerHTML = `<div class="card"><span class="status-err">${escapeHtml(err.message)}</span></div>`;
-  }
-}
-
-// ============================================================
-// TAB 4: M2 Competing Hypotheses & Immutable Preregistration
-// ============================================================
-document.getElementById("btn-load-m2").addEventListener("click", () => {
-  const pid = document.getElementById("m2-project-selector").value;
-  if (pid) loadM2Workbench(pid);
-});
-
-document.getElementById("m2-project-selector").addEventListener("change", (e) => {
-  if (e.target.value) {
-    appState.currentProjectId = e.target.value;
-    loadM2Workbench(e.target.value);
-  }
-});
-
-document.getElementById("btn-run-m2").addEventListener("click", async () => {
-  const pid = document.getElementById("m2-project-selector").value;
-  if (!pid) return toast("请先选择项目", true);
-  const btn = document.getElementById("btn-run-m2");
-  btn.disabled = true;
-  btn.textContent = "⏳ 正在生成模型代码、执行无网沙盒自检、去重、匿名反方审查并锁 SHA-256...";
-  try {
-    const objId = document.getElementById("m2-objective-selector").value || null;
-    const res = await apiJson(`/api/projects/${encodeURIComponent(pid)}/m2/propose`, {
-      method: "POST",
-      body: JSON.stringify({
-        objective_id: objId,
-        tau_sim: Number(document.getElementById("m2-tau-sim").value || 0.88),
-        tau_pred: Number(document.getElementById("m2-tau-pred").value || 0.05),
-        enable_adversary: true,
-      }),
+        const res = await api(`/api/projects/${encodeURIComponent(state.currentProjectId)}/t3/recall`, {
+          method: "POST",
+          body: { query: q, top_k: 5 },
+        });
+        state.t3RecallHits = res.results || [];
+        renderT3Panel(state.kbData);
+      } catch (err) {
+        toast(err.message, true);
+      }
     });
-    toast(`M2 预注册锁定成功：${res.package.hypothesis_set.hypothesis_set_id}`);
-    await loadM2Workbench(pid);
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "🧪 生成竞争假设并锁定 SHA-256 预注册";
+    const clearBtn = $("btn-t3-clear-recall");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        state.t3RecallHits = null;
+        renderT3Panel(state.kbData);
+      });
+    }
+    $("t3-grade-filters").querySelectorAll(".filter-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.t3GradeFilter = btn.dataset.grade;
+        renderT3Panel(state.kbData);
+      });
+    });
+    panel.querySelectorAll(".btn-ban-source").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api(
+            `/api/projects/${encodeURIComponent(state.currentProjectId)}/t3/${encodeURIComponent(btn.dataset.sid)}/tag`,
+            { method: "POST", body: { tag: "BANNED_BY_HUMAN" } }
+          );
+          toast("已屏蔽这条文献");
+          await loadKB(state.currentProjectId);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+    $("btn-t3-upload-vault").addEventListener("click", async () => {
+      const f = $("t3-vault-file").files[0];
+      if (!f) return toast("请先选择 CSV 或 JSON 文件", true);
+      const fd = new FormData();
+      fd.append("file", f);
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(state.currentProjectId)}/vault/upload`, {
+          method: "POST",
+          body: fd,
+        });
+        toast(`已安全挂载 ${res.entry.original_filename}（${res.entry.row_count ?? "?"} 行，SHA-256 已校验）`);
+        await loadKB(state.currentProjectId);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
   }
-});
 
-async function loadM2Workbench(projectId) {
-  const root = document.getElementById("m2-workspace");
-  try {
-    const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/m2`);
-    const objSel = document.getElementById("m2-objective-selector");
-    objSel.innerHTML = data.objectives.length
-      ? data.objectives
-          .slice()
-          .reverse()
-          .map(
-            (o) =>
-              `<option value="${escapeHtml(o.objective_id)}">R${o.round_index} · ${escapeHtml(o.objective_id)} · ${escapeHtml(o.selected_subgraph_title.slice(0, 24))}</option>`
-          )
-          .join("")
-      : `<option value="">（请先在 M1 生成 InquiryObjective）</option>`;
-
-    if (!data.has_objectives) {
-      root.innerHTML = `
-        <div class="card" style="border-color: var(--amber);">
-          <h3 style="color: var(--amber);">🔒 M2 门控拦截：尚未生成 M1 InquiryObjective</h3>
-          <p>请先进入 M1 问题界定锁定局部子问题与稀疏 T3 证据，再进入 M2 预注册竞争假设。</p>
-          <button class="btn btn-primary btn-sm" onclick="switchTab('m1')">前往 M1 问题界定</button>
+  // ==================== RIGHT DRAWER: LIVE INSPECTOR ====================
+  function renderInspector() {
+    const container = $("inspector-content");
+    const kb = state.kbData;
+    const sel = state.selectedElement;
+    if (!kb || !sel) {
+      container.innerHTML = `
+        <div class="inspector-empty">
+          <div class="inspector-empty-icon">◈</div>
+          <h4>点击知识库元素查看透视详情</h4>
+          <p>在 T1 因果图谱中点击任意<strong>节点</strong>或<strong>因果边</strong>，查看主观逻辑、rMAP 博弈权重与文献溯源。</p>
         </div>`;
       return;
     }
 
-    if (!data.hypothesis_sets.length) {
-      root.innerHTML = `<div class="card"><p class="section-sub">尚未有已预注册的竞争假设群。点击上方按钮即可生成 H0 + 互斥机理假设并锁定 SHA-256。</p></div>`;
+    const nodes = kb.t1.active_nodes || [];
+    const edges = kb.t1.active_edges || [];
+    const sourcesMap = Object.fromEntries((kb.t3.sources || []).map((s) => [s.source_id, s]));
+    const nodeNameMap = Object.fromEntries(nodes.map((n) => [n.node_id, n.name]));
+
+    if (sel.type === "node") {
+      const node = nodes.find((n) => n.node_id === sel.id);
+      if (!node) return;
+      const rm = ROLE_LABELS[node.role] || { text: node.role, cls: "badge-slate" };
+      const incident = edges.filter((e) => e.source_id === node.node_id || e.target_id === node.node_id);
+      const relatedSources = [...new Set(incident.flatMap((e) => e.supporting_source_ids || []))];
+
+      container.innerHTML = `
+        <div class="inspector-section">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+            <span class="badge ${rm.cls}">${rm.text}</span>
+          </div>
+          <h3 style="margin:0 0 6px;font-size:17px;">${studyText(node.name)}</h3>
+          <p style="margin:0;font-size:13px;color:var(--ink-secondary);">${studyText(node.description || "暂无详细描述")}</p>
+          <div style="margin-top:8px;font-size:12px;color:var(--ink-muted);">
+            来源：<code>${studyText(node.origin)}</code>
+            ${node.unit ? ` · 单位：<code>${escapeHtml(node.unit)}</code>` : ""}
+            ${node.merged_from?.length ? `<div style="margin-top:4px;">合并自：${node.merged_from.map((m) => `<span class="badge badge-slate">${studyText(m, "原变量")}</span>`).join(" ")}</div>` : ""}
+          </div>
+        </div>
+
+        <div class="inspector-section">
+          <div class="inspector-label">关联因果边 (${incident.length})</div>
+          ${
+            incident
+              .map((e) => {
+                const sn = nodeNameMap[e.source_id] || e.source_id;
+                const tn = nodeNameMap[e.target_id] || e.target_id;
+                return `
+                  <div class="lit-card" style="padding:10px;margin-bottom:8px;cursor:pointer;" data-inspect-edge="${escapeHtml(e.edge_id)}">
+                    <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                      <strong style="font-size:12.5px;">${studyText(sn)} ${escapeHtml(e.pag_endpoint)} ${studyText(tn)}</strong>
+                      <span class="badge ${e.opinion_u < 0.25 ? "badge-green" : "badge-amber"}">u=${e.opinion_u.toFixed(2)}</span>
+                    </div>
+                    <div class="sl-bar">
+                      <div class="sl-b" style="width:${(e.opinion_b * 100).toFixed(1)}%"></div>
+                      <div class="sl-d" style="width:${(e.opinion_d * 100).toFixed(1)}%"></div>
+                      <div class="sl-u" style="width:${(e.opinion_u * 100).toFixed(1)}%"></div>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("") || `<div class="empty-hint">暂无活跃因果边</div>`
+          }
+        </div>
+
+        <div class="inspector-section">
+          <div class="inspector-label">关联 T3 文献溯源 (${relatedSources.length})</div>
+          ${
+            relatedSources
+              .map((sid) => {
+                const s = sourcesMap[sid];
+                return `<button class="cite-chip" style="margin:3px 4px 3px 0;" data-jump-src="${escapeHtml(sid)}">📄 ${escapeHtml(s ? s.title.slice(0, 26) : "来源文献")}</button>`;
+              })
+              .join("") || `<div style="font-size:12px;color:var(--ink-muted);">暂无直接挂载文献，可在「知识库对话」中执行 HippoRAG-2 溯源。</div>`
+          }
+        </div>
+
+        <div class="inspector-section">
+          <button class="btn btn-primary btn-block btn-sm" id="btn-ask-about-node">💬 向知识库追问「${studyText(node.name)}」的证据</button>
+        </div>
+      `;
+
+      container.querySelectorAll("[data-inspect-edge]").forEach((el) => {
+        el.addEventListener("click", () => {
+          state.selectedElement = { type: "edge", id: el.dataset.inspectEdge };
+          renderT1GraphAndStats(kb);
+          renderInspector();
+        });
+      });
+      container.querySelectorAll("[data-jump-src]").forEach((el) => {
+        el.addEventListener("click", () => jumpToT3Source(el.dataset.jumpSrc));
+      });
+      $("btn-ask-about-node").addEventListener("click", () => {
+        setDrawerTab("copilot", true);
+        askCopilot(`请结合 T1 因果图谱、T2 文献分歧和 T3 文献证据，详细分析「${node.name}」的影响机制与不确定性。`);
+      });
+    } else if (sel.type === "edge") {
+      const edge = edges.find((e) => e.edge_id === sel.id);
+      if (!edge) return;
+      const sn = nodeNameMap[edge.source_id] || edge.source_id;
+      const tn = nodeNameMap[edge.target_id] || edge.target_id;
+      const vec = edge.causal_r_vec || [0, 0, 0, 0, 0];
+      const vecLabels = ["u → v (直接因果)", "v → u (反向因果)", "u ↔ v (纯潜混杂)", "因果与混杂并存", "∅ 无直接关系"];
+      const vecTotal = vec.reduce((a, b) => a + b, 0) + 5.0;
+
+      container.innerHTML = `
+        <div class="inspector-section">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+            <span class="badge badge-teal">PAG 边 · ${escapeHtml(edge.pag_endpoint)}</span>
+            <span class="badge badge-slate">${studyText(edge.origin)}</span>
+          </div>
+          <h3 style="margin:0 0 4px;font-size:16px;">${studyText(sn)} → ${studyText(tn)}</h3>
+          <div style="font-size:12px;color:var(--ink-muted);">条件上下文：<code>${studyText(edge.condition_context)}</code></div>
+        </div>
+
+        <div class="inspector-section">
+          <div class="inspector-label">主观逻辑观点元组 (Subjective Logic)</div>
+          <div class="sl-bar" style="height:14px;">
+            <div class="sl-b" style="width:${(edge.opinion_b * 100).toFixed(1)}%"></div>
+            <div class="sl-d" style="width:${(edge.opinion_d * 100).toFixed(1)}%"></div>
+            <div class="sl-u" style="width:${(edge.opinion_u * 100).toFixed(1)}%"></div>
+          </div>
+          <div class="sl-legend">
+            <span>信念 b = <strong>${edge.opinion_b.toFixed(3)}</strong></span>
+            <span>反驳 d = <strong>${edge.opinion_d.toFixed(3)}</strong></span>
+            <span>无知 u = <strong>${edge.opinion_u.toFixed(3)}</strong></span>
+          </div>
+          <div style="margin-top:8px;font-size:12.5px;">
+            冲突度 <code>2·min(b,d)</code> = <strong style="color:${edge.conflict_score >= 0.3 ? "var(--amber)" : "var(--ink)"};">${edge.conflict_score.toFixed(3)}</strong>
+          </div>
+        </div>
+
+        <div class="inspector-section">
+          <div class="inspector-label">rMAP 先验-实证分离记账</div>
+          <div style="font-size:12.5px;display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+            <div class="lit-card" style="margin:0;padding:8px;">
+              <div style="font-size:11px;color:var(--ink-muted);">文献后验权重</div>
+              <strong style="font-size:15px;">${(edge.w_lit_post * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="lit-card" style="margin:0;padding:8px;">
+              <div style="font-size:11px;color:var(--ink-muted);">先验-数据冲突 BF</div>
+              <strong style="font-size:15px;color:${edge.bf_conflict > 20 ? "var(--red)" : "var(--ink)"};">${edge.bf_conflict.toFixed(2)}</strong>
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--ink-secondary);">
+            文献先验：<code>Beta(${edge.alpha_lit.toFixed(2)}, ${edge.beta_lit.toFixed(2)})</code> (w_V=${edge.w_vague})<br/>
+            实证累积统计量：<code>k=${edge.emp_k.toFixed(1)} / n=${edge.emp_n.toFixed(1)}</code>
+          </div>
+        </div>
+
+        <div class="inspector-section">
+          <div class="inspector-label">底层 5 态因果 Dirichlet 分布</div>
+          ${vecLabels
+            .map((lbl, idx) => {
+              const prob = (vec[idx] + 1.0) / vecTotal;
+              return `
+                <div style="margin-bottom:6px;">
+                  <div style="display:flex;justify-content:space-between;font-size:11.5px;">
+                    <span>${lbl}</span><span>${(prob * 100).toFixed(1)}%</span>
+                  </div>
+                  <div class="prop-track" style="height:7px;">
+                    <div class="prop-fill" style="width:${(prob * 100).toFixed(1)}%;"></div>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+
+        <div class="inspector-section">
+          <div class="inspector-label">支撑文献 (${(edge.supporting_source_ids || []).length})</div>
+          ${
+            (edge.supporting_source_ids || [])
+              .map((sid) => {
+                const s = sourcesMap[sid];
+                return `<button class="cite-chip" style="margin:3px 4px 3px 0;" data-jump-src="${escapeHtml(sid)}">📄 ${escapeHtml(s ? s.title.slice(0, 26) : "来源文献")}</button>`;
+              })
+              .join("") || `<div style="font-size:12px;color:var(--ink-muted);">暂无关联文献。</div>`
+          }
+        </div>
+      `;
+      container.querySelectorAll("[data-jump-src]").forEach((el) => {
+        el.addEventListener("click", () => jumpToT3Source(el.dataset.jumpSrc));
+      });
+    }
+  }
+
+  function jumpToT3Source(sourceId) {
+    state.t3HighlightId = sourceId;
+    state.t3GradeFilter = "ALL";
+    setView("kb");
+    setKBTab("t3");
+    if (state.kbData) renderT3Panel(state.kbData);
+    setTimeout(() => {
+      const el = document.getElementById(`lit-${sourceId}`);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 60);
+  }
+
+  // ==================== RIGHT DRAWER: INTERACTIVE KB COPILOT ====================
+  function renderCopilotChat() {
+    const box = $("copilot-messages");
+    const msgs = state.chatByProject[state.currentProjectId] || [];
+    if (!msgs.length) {
+      box.innerHTML = `
+        <div class="chat-msg chat-assistant">
+          <div class="chat-role">四层知识库科研助手</div>
+          <div class="chat-bubble">
+            已连接当前项目的 <strong>T0–T3 知识库</strong> 与 <strong>HippoRAG-2 稀疏召回引擎</strong>。你可以点击下方快捷问题，或输入任何关于因素占比、文献冲突、因果不确定性与下一步实验建议的问题。
+          </div>
+        </div>`;
       return;
     }
-
-    const latest = data.hypothesis_sets[data.hypothesis_sets.length - 1];
-    const crit = latest.critique_summary || {};
-    const dedup = latest.dedup_summary || {};
-
-    const hypCards = latest.competing_hypotheses
-      .map((h) => {
-        const isNull = h.role === "NULL_BASELINE";
-        const code = data.model_codes[h.model_program_ref] || "";
-        const preds = (h.falsifiable_predictions || [])
-          .map((p) => `<li><strong>${escapeHtml(p.metric)}</strong>: ${escapeHtml(p.severe_falsification_rule)}</li>`)
+    box.innerHTML = msgs
+      .map((m) => {
+        if (m.role === "user") {
+          return `
+            <div class="chat-msg chat-user">
+              <div class="chat-role">我</div>
+              <div class="chat-bubble">${escapeHtml(m.text)}</div>
+            </div>`;
+        }
+        const t3Chips = (m.cited_t3 || [])
+          .slice(0, 4)
+          .map(
+            (h) =>
+              `<button class="cite-chip" data-jump-src="${escapeHtml(h.source.source_id)}">📄 ${escapeHtml(h.source.title.slice(0, 20))}…</button>`
+          )
+          .join("");
+        const nodeChips = (m.cited_t1_nodes || [])
+          .slice(0, 4)
+          .map(
+            (n) =>
+              `<button class="cite-chip node-chip" data-jump-node="${escapeHtml(n.node_id)}">◈ ${studyText(n.name)}</button>`
+          )
+          .join("");
+        const actionBtns = (m.suggested_actions || [])
+          .map(
+            (a) =>
+              `<button class="btn btn-outline btn-sm" style="margin-top:6px;" data-copilot-act="${escapeHtml(a.action)}">${escapeHtml(a.label)}</button>`
+          )
           .join("");
         return `
-          <div class="provider-card" style="border-color:${isNull ? "var(--amber)" : "var(--primary)"};">
-            <div class="provider-header">
-              <div class="row">
-                <strong>${escapeHtml(h.hid)}</strong>
-                <span class="badge ${isNull ? "badge-amber" : "badge-blue"}">${escapeHtml(h.role)}</span>
-                <span class="badge badge-green">先验权重 P(H) = ${(h.prior_weight * 100).toFixed(1)}%</span>
-                <span class="badge badge-purple mono">探针分布: [${(h.probe_predictive_dist || []).map((x) => x.toFixed(2)).join(", ")}]</span>
-              </div>
-              <span class="mono" style="color:var(--muted);">${escapeHtml((h.program_sha256 || "").slice(0, 22))}...</span>
+          <div class="chat-msg chat-assistant">
+            <div class="chat-role">知识库助手 · ${m.mode === "pllm_kb_grounded" ? "结合项目证据生成" : "确定性知识库综合"}</div>
+            <div class="chat-bubble">
+              ${renderSimpleMarkdown(studyNames.prose(m.answer_markdown))}
+              ${t3Chips || nodeChips ? `<div class="chat-citations">${nodeChips}${t3Chips}</div>` : ""}
+              ${actionBtns ? `<div style="margin-top:6px;">${actionBtns}</div>` : ""}
             </div>
-            <p style="margin:4px 0 8px;">${escapeHtml(h.summary)}</p>
-            <div class="grid-2" style="font-size:12px;">
-              <div><strong>严苛可证伪预测：</strong><ul style="margin:4px 0;padding-left:18px;">${preds || "<li>无</li>"}</ul></div>
-              <div>
-                <strong>辅助假设：</strong>${escapeHtml((h.auxiliary_assumptions || []).join("；") || "无")}<br/>
-                <strong>基准边缘分布：</strong><span class="mono">${escapeHtml(JSON.stringify(h.baseline_marginals || {}))}</span>
-              </div>
-            </div>
-            <details style="margin-top:8px;">
-              <summary style="cursor:pointer;color:var(--primary);font-size:12px;">查看无网沙盒自检通过的前向模型源码 (${escapeHtml(h.model_program_ref)})</summary>
-              <pre class="pre-box mono" style="margin-top:6px;">${escapeHtml(code)}</pre>
-            </details>
           </div>`;
       })
       .join("");
+    box.scrollTop = box.scrollHeight;
 
-    const jsMatrix = dedup.pairwise_js_matrix || {};
-    const hids = Object.keys(jsMatrix);
-    const jsTable = hids.length
-      ? `<table><thead><tr><th>JS (bits)</th>${hids.map((id) => `<th class="mono">${escapeHtml(id)}</th>`).join("")}</tr></thead><tbody>` +
-        hids
-          .map(
-            (r) =>
-              `<tr><td class="mono"><strong>${escapeHtml(r)}</strong></td>${hids.map((c) => `<td>${Number(jsMatrix[r]?.[c] ?? 0).toFixed(4)}</td>`).join("")}</tr>`
-          )
-          .join("") +
-        `</tbody></table>`
-      : "";
-
-    const findingsHtml = (crit.findings || []).length
-      ? (crit.findings || [])
-          .map(
-            (f) =>
-              `<div class="route-box"><strong>[${escapeHtml(f.candidate_alias)}] ${escapeHtml(f.category)} (${escapeHtml(f.severity)})</strong><div>${escapeHtml(f.message)}</div><div style="font-size:12px;color:var(--green);">建议：${escapeHtml(f.suggestion)}</div></div>`
-          )
-          .join("")
-      : `<p class="section-sub">无重大问题。</p>`;
-
-    root.innerHTML = `
-      <div class="card" style="border-color: var(--green);">
-        <div class="row" style="justify-content:space-between;">
-          <h3 style="margin:0;color:var(--green);">🔒 T2 不可变预注册锁：${escapeHtml(latest.hypothesis_set_id)}</h3>
-          <span class="badge badge-purple">历史预注册版本数：${data.hypothesis_sets.length}</span>
-        </div>
-        <div class="mono" style="margin-top:8px;color:#cbd5e1;">
-          Preregistration Hash: <strong>${escapeHtml(latest.preregistration_hash)}</strong><br/>
-          Parent Objective: ${escapeHtml(latest.parent_objective_id || "-")} · Supersedes: ${escapeHtml(latest.supersedes_id || "首版")}
-        </div>
-      </div>
-      <div class="card">
-        <h3>互斥竞争假设群（独立 H0 + 竞争机理 + 沙盒通过模型）</h3>
-        ${hypCards}
-      </div>
-      <div class="grid-2">
-        <div class="card">
-          <h3>先验偏移去重与组内探针 JS 散度矩阵</h3>
-          <div style="margin-bottom:8px;">状态：<span class="badge ${dedup.all_passed ? "badge-green" : "badge-red"}">${dedup.all_passed ? "PASSED" : "REJECTED"}</span></div>
-          ${jsTable}
-        </div>
-        <div class="card">
-          <h3>洁净上下文匿名反方审查报告</h3>
-          <div style="margin-bottom:8px;">结论：<span class="badge badge-blue">${escapeHtml(crit.verdict || "N/A")}</span> · ${escapeHtml(crit.summary || "")}</div>
-          ${findingsHtml}
-        </div>
-      </div>
-    `;
-  } catch (err) {
-    root.innerHTML = `<div class="card"><span class="status-err">${escapeHtml(err.message)}</span></div>`;
-  }
-}
-
-// ============================================================
-// TAB 5: M3-M5 Inner-Loop Empirical Discovery Workbench
-// ============================================================
-document.getElementById("btn-load-loop").addEventListener("click", () => {
-  const pid = document.getElementById("loop-project-selector").value;
-  if (pid) loadInnerLoopWorkbench(pid);
-});
-document.getElementById("loop-project-selector").addEventListener("change", (e) => {
-  if (e.target.value) {
-    appState.currentProjectId = e.target.value;
-    loadInnerLoopWorkbench(e.target.value);
-  }
-});
-
-document.getElementById("btn-run-loop").addEventListener("click", async () => {
-  const pid = document.getElementById("loop-project-selector").value;
-  if (!pid) return toast("请先选择一个已完成 M0 冻结的项目", true);
-  const btn = document.getElementById("btn-run-loop");
-  btn.disabled = true;
-  btn.textContent = "⏳ 正在运行 M1→M2→M3 BOED→M4 隔离执行→M5 盲审与五态判决...";
-  try {
-    const res = await apiJson(`/api/projects/${encodeURIComponent(pid)}/inner-loop/run`, {
-      method: "POST",
-      body: JSON.stringify({
-        initial_budget: Number(document.getElementById("loop-budget").value || 60),
-        max_iterations: Number(document.getElementById("loop-max-iter").value || 3),
-        target_ri_width: Number(document.getElementById("loop-target-width").value || 0.12),
-      }),
+    box.querySelectorAll("[data-jump-src]").forEach((el) => {
+      el.addEventListener("click", () => jumpToT3Source(el.dataset.jumpSrc));
     });
-    toast(`内环完成！终态判决：${res.summary.final_verdict}（共 ${res.summary.total_iterations} 轮）`);
-    await loadInnerLoopWorkbench(pid);
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "⚡ 一键运行 M1→M5 内环闭环";
+    box.querySelectorAll("[data-jump-node]").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.selectedElement = { type: "node", id: el.dataset.jumpNode };
+        setView("kb");
+        setKBTab("t1");
+        if (state.kbData) renderT1GraphAndStats(state.kbData);
+        setDrawerTab("inspector", true);
+        renderInspector();
+      });
+    });
+    box.querySelectorAll("[data-copilot-act]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const act = el.dataset.copilotAct;
+        if (act === "goto_hag") setView("hag");
+        else if (act === "goto_discovery" || act === "run_inner_loop") setView("discovery");
+      });
+    });
   }
-});
 
-async function loadInnerLoopWorkbench(projectId) {
-  const root = document.getElementById("loop-workspace");
-  try {
-    const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/inner-loop`);
-    if (!data.audits.length && !data.protocols.length) {
-      root.innerHTML = `<div class="card"><p class="section-sub">尚未有 M3–M5 实证闭环记录。点击上方「⚡ 一键运行 M1→M5 内环闭环」即可自动执行全流程。</p></div>`;
+  async function askCopilot(question) {
+    if (!state.currentProjectId) {
+      toast("请先选择或创建一个研究项目", true);
       return;
     }
-    const latestProto = data.protocols[data.protocols.length - 1];
-    const latestTel = data.telemetry[data.telemetry.length - 1];
-    const latestAud = data.audits[data.audits.length - 1];
+    const q = (question || "").trim();
+    if (!q) return;
+    const pid = state.currentProjectId;
+    state.chatByProject[pid] = state.chatByProject[pid] || [];
+    state.chatByProject[pid].push({ role: "user", text: q });
+    renderCopilotChat();
 
-    const m3Rows = (latestProto?.all_scored_candidates || [])
-      .map(
-        (s, idx) =>
-          `<tr><td>${idx === 0 ? "★ " : ""}${escapeHtml(s.candidate.title)}</td><td class="mono">${escapeHtml(s.candidate.channel)}</td><td>${s.candidate.cost}</td><td>${s.eig_model_bits.toFixed(4)}</td><td>${s.eig_param_bits.toFixed(4)}</td><td><strong style="color:var(--green);">${s.normalized_utility.toFixed(4)}</strong></td></tr>`
-      )
-      .join("");
+    const btn = $("btn-copilot-send");
+    btn.disabled = true;
+    btn.textContent = "检索中…";
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(pid)}/kb/ask`, {
+        method: "POST",
+        body: { question: q, top_k: 5 },
+      });
+      state.chatByProject[pid].push({
+        role: "assistant",
+        mode: res.mode,
+        answer_markdown: res.answer_markdown,
+        cited_t3: res.cited_t3 || [],
+        cited_t1_nodes: res.cited_t1_nodes || [],
+        suggested_actions: res.suggested_actions || [],
+      });
+      renderCopilotChat();
+    } catch (err) {
+      toast(`提问失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "发送";
+    }
+  }
 
-    const riRows = (latestTel?.ri_estimates || [])
-      .map(
-        (r) =>
-          `<tr><td><strong>${escapeHtml(r.factor_name)}</strong></td><td><strong>${(r.mean_ri * 100).toFixed(1)}%</strong></td><td class="mono">[${(r.hdi_low * 100).toFixed(1)}%, ${(r.hdi_high * 100).toFixed(1)}%]</td><td>${(r.hdi_width * 100).toFixed(1)}%</td></tr>`
-      )
-      .join("");
+  // ==================== VIEW 2: M0 HAG 5-CARD CALIBRATION STUDIO ====================
+  async function loadM0(projectId) {
+    if (!projectId) return;
+    try {
+      const data = await api(`/api/projects/${encodeURIComponent(projectId)}/m0`);
+      if (state.currentProjectId !== projectId) return;
+      state.m0Data = data;
+      rebuildStudyNames();
+      // Initialize draft slots from current selections
+      const scope = data.calibration_package?.card1_scope;
+      state.hagDraft.selectedSlots = Object.fromEntries((scope?.ambiguity_slots || []).map(slot => [slot.slot_id, scope.current_slot_selections?.[slot.slot_id] ?? slot.default_for_draft]));
+      renderHAGStudio();
+    } catch (err) {
+      toast(`加载校准包失败：${err.message}`, true);
+    }
+  }
 
-    const claimRows = (latestAud?.blind_audit?.verdicts || [])
-      .map(
-        (v) =>
-          `<tr><td class="mono">${escapeHtml(v.claim_id)}</td><td>${escapeHtml(v.claim_text)}</td><td><span class="badge ${v.status === "SUPPORTED" ? "badge-green" : "badge-red"}">${escapeHtml(v.status)}</span></td><td class="mono">${escapeHtml(v.cited_metric_key)}</td></tr>`
-      )
-      .join("");
+  function renderHAGStudio() {
+    const data = state.m0Data;
+    const ws = $("hag-workspace");
+    if (!data) {
+      ws.innerHTML = `<div class="surface-card empty-hint">请先从左侧选择项目或发起新研究。</div>`;
+      return;
+    }
+    const pkg = data.calibration_package;
+    const frozen = data.status === "APPROVED_READY_FOR_M1";
+    const isLocked = frozen || data.demo_mode || data.status === "STOPPED_WITH_REPORT";
+    const isStopped = data.status === "STOPPED_WITH_REPORT";
+    const c1 = pkg.card1_scope;
+    const c2 = pkg.card2_t0;
+    const c3 = pkg.card3_t1;
+    const c4 = pkg.card4_t2;
+    const c5 = pkg.card5_t3;
 
-    root.innerHTML = `
+    ws.innerHTML = `
       ${
-        latestAud
-          ? `<div class="card" style="border-color: var(--green);">
+        frozen
+          ? `<div class="verdict-banner verdict-support">
               <div class="row" style="justify-content:space-between;">
-                <h3 style="margin:0;color:var(--green);">🏁 M5 五态认知判决：${escapeHtml(latestAud.verdict)}</h3>
-                <div class="row">
-                  <span class="badge badge-blue">路由：${escapeHtml(latestAud.next_route)}</span>
-                  <span class="badge badge-purple">Realized KL: ${latestAud.realized_kl_bits.toFixed(3)} bits</span>
-                  <span class="badge badge-green">ACE 更新 T1: ${latestAud.ace_ops_applied_count} 步</span>
+                <div>
+                  <strong>研究边界已确认并冻结</strong>
+                  <div style="font-size:12.5px;margin-top:4px;">
+                    ${data.alignment_diff ? `校准一致性 F1 = <strong>${data.alignment_diff.alignment_f1}</strong>` : ""}
+                  </div>
                 </div>
-              </div>
-              <div class="mono" style="margin-top:8px;color:#cbd5e1;">
-                后验概率 P(H|D): ${escapeHtml(JSON.stringify(latestAud.posterior_probs))} · BF(best vs H0) = ${latestAud.bf_best_vs_null} · BF(best vs 2nd) = ${latestAud.bf_best_vs_second}
+                <div class="row">
+                  <button class="btn btn-outline btn-sm" id="btn-hag-go-kb">查看知识库</button>
+                  <button class="btn btn-green btn-sm" id="btn-hag-go-disc">查看研究记录 →</button>
+                </div>
               </div>
             </div>`
           : ""
       }
-      <div class="grid-2">
-        <div class="card">
-          <h3>M3 双轨 BOED 实证方案选优</h3>
-          <table><thead><tr><th>候选方案</th><th>通道</th><th>成本</th><th>EIG_model</th><th>EIG_param</th><th>效用 U(ξ)</th></tr></thead><tbody>${m3Rows}</tbody></table>
+      ${
+        isStopped && data.exploratory_report_md
+          ? `<div class="surface-card" style="border-left:4px solid var(--primary);">
+              <h2 class="card-title">📄 M0 探索性证据综合报告（STOP 交付）</h2>
+              <div class="prose-box">${renderSimpleMarkdown(studyNames.prose(data.exploratory_report_md))}</div>
+            </div>`
+          : ""
+      }
+
+      <!-- CARD 1: Scope & Ambiguity Slots -->
+      <div class="hag-card">
+        <div class="card-header-row">
+          <div>
+            <h3 class="card-title"><span class="hag-card-num">1</span>研究口径</h3>
+            <p class="card-sub">选择每项口径后，系统会将它们写入研究宪章。</p>
+          </div>
+          <span class="badge badge-blue">${studyText(c1.research_paradigm, "研究设计")} · 已修订 ${data.revision_rounds} 次</span>
         </div>
-        <div class="card">
-          <h3>M4 宿主签名实证结果 · 因素占比 RI 与 95% HDI</h3>
-          <div class="mono" style="font-size:11px;color:var(--muted);margin-bottom:6px;">Host Signature: ${escapeHtml((latestTel?.host_signature_hash || "").slice(0, 32))}... · Train/Holdout: ${latestTel?.n_train ?? 0}/${latestTel?.n_holdout ?? 0}</div>
-          <table><thead><tr><th>影响因素</th><th>后验均值 RI</th><th>95% HDI</th><th>区间宽度</th></tr></thead><tbody>${riRows}</tbody></table>
+        ${(c1.ambiguity_slots || [])
+          .map((slot) => {
+            const curVal = state.hagDraft.selectedSlots[slot.slot_id] || slot.default_for_draft;
+            return `
+              <div style="margin-bottom:14px;">
+                <div class="field-label">${studyText(slot.question)}</div>
+                <div class="slot-option-grid">
+                  ${(slot.candidate_options || [])
+                    .map(
+                      (opt) => `
+                    <div class="slot-option-card ${curVal === opt ? "selected" : ""}" data-slot-id="${escapeHtml(slot.slot_id)}" data-slot-val="${escapeHtml(opt)}">
+                      ${curVal === opt ? "✓ " : ""}${studyText(opt)}
+                    </div>`
+                    )
+                    .join("")}
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+
+      <!-- CARD 2: T0 Hard Core -->
+      <div class="hag-card">
+        <h3 class="card-title"><span class="hag-card-num">2</span>研究约束与定义</h3>
+        <div class="split-2col hag-formulas">
+          <div>
+            <div class="inspector-label">待锁定公理</div>
+            ${(c2.axioms || [])
+              .map(
+                (a) => `<div class="lit-card" style="padding:10px;margin-bottom:6px;"><strong>${studyText(a.name)}</strong><div class="scientific-formula formula-axiom">${ResearchMath.render(a.expression, escapeHtml)}</div></div>`
+              )
+              .join("")}
+          </div>
+          <div>
+            <div class="inspector-label">操作化定义</div>
+            ${(c2.operational_definitions || [])
+              .map(
+                (d) => `<div class="lit-card" style="padding:10px;margin-bottom:6px;"><strong>${studyText(d.metric_name)}</strong><div class="scientific-formula">${ResearchMath.render(d.mathematical_formula, escapeHtml)}</div></div>`
+              )
+              .join("")}
+          </div>
         </div>
       </div>
-      <div class="card">
-        <h3>M5 独立单主张洁净上下文盲审报告（状态：${latestAud?.blind_audit?.all_passed ? "100% PASSED" : "REJECTED"}）</h3>
-        <table><thead><tr><th>ID</th><th>原子主张</th><th>盲审判定</th><th>引用统计键</th></tr></thead><tbody>${claimRows}</tbody></table>
+
+      <!-- CARD 3: T1 Skeleton Interactive Editing -->
+      <div class="hag-card">
+        <div class="card-header-row">
+          <div>
+            <h3 class="card-title"><span class="hag-card-num">3</span>变量与因素</h3>
+            <p class="card-sub">${isLocked ? "本次研究采用的结果变量和影响因素。" : "可添加、移除或合并因素，确认校准后生效。"}</p>
+          </div>
+        </div>
+        <div class="filter-pills" style="margin-bottom:12px;">
+          ${(c3.nodes || [])
+            .map((n) => {
+              const markedDel = state.hagDraft.removeVariableIds.includes(n.node_id);
+              const rm = ROLE_LABELS[n.role] || { text: n.role, cls: "badge-slate" };
+              return `
+                <div class="lit-card" style="padding:8px 12px;margin:0;display:inline-flex;align-items:center;gap:8px;${markedDel ? "opacity:0.45;text-decoration:line-through;" : ""}">
+                  <span class="badge ${rm.cls}">${rm.text}</span>
+                  <strong>${studyText(n.name)}</strong>
+                  ${
+                    !isLocked && n.role !== "outcome"
+                      ? `<button class="icon-btn btn-hag-toggle-rm" data-nid="${escapeHtml(n.node_id)}" title="${markedDel ? "撤销删除" : "标记移除"}">${markedDel ? "↩" : "✕"}</button>`
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+
+        ${
+          !isLocked
+            ? `<div class="row" style="background:var(--bg-subtle);padding:10px 12px;border-radius:8px;border:1px solid var(--border);margin-bottom:10px;">
+                <input type="text" id="hag-add-name" placeholder="新变量名称" class="grow" />
+                <select id="hag-add-role" style="width:150px;">
+                  <option value="observable">可观测因子</option>
+                  <option value="controllable">可控干预因子</option>
+                  <option value="latent_moderator">潜在调节/混杂</option>
+                </select>
+                <button class="btn btn-outline btn-sm" id="btn-hag-add-var">＋ 添加变量</button>
+              </div>`
+            : ""
+        }
+
+        ${!isLocked && c3.nodes.length > 1 ? `<details class="record-details"><summary>合并变量</summary>
+          <div class="merge-inputs"><label>选择要合并的变量<select id="hag-merge-sources" multiple size="4">
+            ${c3.nodes.filter(n=>n.role!=="outcome").map(n=>`<option value="${escapeHtml(n.node_id)}">${studyText(n.name)}</option>`).join("")}</select></label>
+          <label>合并后名称<input id="hag-merge-name"></label>
+          <button type="button" class="btn btn-outline btn-sm" id="btn-hag-merge">暂存合并</button></div></details>` : ""}
+        <div id="hag-staged-summary" style="font-size:12.5px;color:var(--primary);">
+          ${renderStagedSummary()}
+        </div>
       </div>
+
+      <!-- CARD 4: T2 Conflicts & Routes -->
+      <div class="hag-card">
+        <h3 class="card-title"><span class="hag-card-num">4</span>文献分歧与建模方案</h3>
+        ${(c4.open_conflicts || [])
+          .map(
+            (c) => `<div class="conflict-card"><strong>${studyText(c.factor_or_edge)}：</strong>${studyText(c.summary)}</div>`
+          )
+          .join("") || `<div style="font-size:13px;color:var(--ink-muted);margin-bottom:8px;">当前未发现跨文献显著冲突。</div>`}
+        <div class="split-2col">
+          ${(c4.modeling_routes || [])
+            .map(
+              (r) => `<div class="lit-card" style="margin:0;"><strong>${studyText(r.title)}</strong> <span class="badge badge-blue">${studyText(r.required_channel)}</span><div style="font-size:12.5px;color:var(--ink-secondary);margin-top:4px;">${studyText(r.description)}</div></div>`
+            )
+            .join("")}
+        </div>
+      </div>
+
+      <!-- CARD 5: T3 Sources & Private Vault -->
+      <div class="hag-card">
+        <div class="card-header-row">
+          <div>
+            <h3 class="card-title"><span class="hag-card-num">5</span>证据来源与研究数据</h3>
+            <p class="card-sub">当前有效文献 ${c5.total_active_sources} 篇；可勾选剔除低质信源，或上传你的调研/订单 CSV 至不可变只读数据卷。</p>
+          </div>
+          ${
+            !isLocked
+              ? `<div class="row">
+                  <input type="file" id="hag-vault-file" accept=".csv,.json" style="width:220px;" />
+                  <button class="btn btn-outline btn-sm" id="btn-hag-upload">上传私有数据</button>
+                </div>`
+              : ""
+          }
+        </div>
+        <table class="clean-table">
+          <thead><tr>${!isLocked ? "<th style='width:55px;'>屏蔽</th>" : ""}<th>文献标题</th><th>年份</th><th>GRADE</th><th>ESS</th></tr></thead>
+          <tbody>
+            ${(c5.top_sources || [])
+              .map((s) => {
+                const gm = GRADE_LABELS[s.grade] || { text: s.grade, cls: "badge-slate" };
+                const checked = state.hagDraft.banSourceIds.includes(s.source_id) ? "checked" : "";
+                return `
+                  <tr>
+                    ${!isLocked ? `<td><input type="checkbox" class="hag-ban-cb" data-sid="${escapeHtml(s.source_id)}" ${checked} style="width:auto;" /></td>` : ""}
+                    <td><strong>${escapeHtml(s.title)}</strong></td>
+                    <td>${s.pub_year}</td>
+                    <td><span class="badge ${gm.cls}">${gm.text}</span></td>
+                    <td>${s.ess_single.toFixed(2)}</td>
+                  </tr>
+                `;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+
+      <!-- STICKY HAG DECISION BAR -->
+      ${
+        !isLocked
+          ? `<div class="hag-sticky-bar">
+              <div class="row" style="justify-content:space-between;">
+                <div class="grow">
+                  <input type="text" id="hag-delta-queries" placeholder="定向补检关键词（可选，用逗号分隔）" />
+                </div>
+                <div class="row">
+                  <button class="btn btn-amber" id="btn-hag-revise">修订并补检</button>
+                  <button class="btn btn-outline" id="btn-hag-stop">结束并生成报告</button>
+                  <button class="btn btn-green" id="btn-hag-approve">确认并锁定研究边界</button>
+                </div>
+              </div>
+            </div>`
+          : ""
+      }
     `;
-  } catch (err) {
-    root.innerHTML = `<div class="card"><span class="status-err">${escapeHtml(err.message)}</span></div>`;
+
+    // Bind HAG interactions
+    const goKb = $("btn-hag-go-kb");
+    if (goKb) goKb.addEventListener("click", () => setView("kb"));
+    const goDisc = $("btn-hag-go-disc");
+    if (goDisc) goDisc.addEventListener("click", () => setView("discovery"));
+
+    if (!isLocked) {
+      ws.querySelectorAll(".slot-option-card").forEach((card) => {
+        card.addEventListener("click", () => {
+          state.hagDraft.selectedSlots[card.dataset.slotId] = card.dataset.slotVal;
+          renderHAGStudio();
+        });
+      });
+
+      const merge = $("btn-hag-merge");
+      if(merge) merge.onclick = () => {
+        const ids = [...$("hag-merge-sources").selectedOptions].map(o=>o.value);
+        const name = $("hag-merge-name").value.trim();
+        if(ids.length<2 || !name) return toast("请选择至少两个变量，并填写合并后名称", true);
+        state.hagDraft.mergeInstructions.push({source_node_ids:ids,new_node_id:newVariableId(),new_name:name,description:name});
+        renderHAGStudio();
+      };
+      ws.querySelectorAll(".btn-hag-toggle-rm").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const nid = btn.dataset.nid;
+          const idx = state.hagDraft.removeVariableIds.indexOf(nid);
+          if (idx >= 0) state.hagDraft.removeVariableIds.splice(idx, 1);
+          else state.hagDraft.removeVariableIds.push(nid);
+          renderHAGStudio();
+        });
+      });
+
+      $("btn-hag-add-var").addEventListener("click", () => {
+        const name = $("hag-add-name").value.trim();
+        const role = $("hag-add-role").value;
+        if (!name) return toast("请填写变量名称", true);
+        state.hagDraft.addVariables.push({ node_id: newVariableId(), name, role, description: "人类校准新增变量" });
+        toast(`已暂存新增变量「${name}」`);
+        renderHAGStudio();
+      });
+
+      ws.querySelectorAll(".hag-ban-cb").forEach((cb) => {
+        cb.addEventListener("change", () => {
+          const sid = cb.dataset.sid;
+          if (cb.checked && !state.hagDraft.banSourceIds.includes(sid)) {
+            state.hagDraft.banSourceIds.push(sid);
+          } else if (!cb.checked) {
+            state.hagDraft.banSourceIds = state.hagDraft.banSourceIds.filter((x) => x !== sid);
+          }
+          $("hag-staged-summary").innerHTML = renderStagedSummary();
+        });
+      });
+
+      $("btn-hag-upload").addEventListener("click", async () => {
+        const f = $("hag-vault-file").files[0];
+        if (!f) return toast("请选择要上传的 CSV/JSON 文件", true);
+        const fd = new FormData();
+        fd.append("file", f);
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(state.currentProjectId)}/vault/upload`, {
+            method: "POST",
+            body: fd,
+          });
+          toast(`已挂载私数：${res.entry.original_filename} (${res.entry.row_count ?? "?"} 行)`);
+          await loadM0(state.currentProjectId);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+
+      $("btn-hag-revise").addEventListener("click", () => submitHAGDecision("REVISE"));
+      $("btn-hag-stop").addEventListener("click", () => submitHAGDecision("STOP"));
+      $("btn-hag-approve").addEventListener("click", () => submitHAGDecision("APPROVE"));
+    }
   }
-}
 
-// ============================================================
-// TAB 6: M6 Outer-Loop Meta-Evolution Workbench
-// ============================================================
-document.getElementById("btn-load-m6").addEventListener("click", () => loadM6Workbench());
-document.getElementById("btn-run-m6").addEventListener("click", async () => {
-  const blockId = document.getElementById("m6-block-selector").value;
-  if (!blockId) return toast("请先选择目标 # EVOLVE-BLOCK", true);
-  const btn = document.getElementById("btn-run-m6");
-  btn.disabled = true;
-  btn.textContent = "⏳ 正在执行 HGM 支系选父、策略变异与双集零退化 Bootstrap 门控...";
-  try {
-    const res = await apiJson("/api/m6/epoch", {
-      method: "POST",
-      body: JSON.stringify({ target_block_id: blockId, demo_mode: true }),
-    });
-    const r = res.result;
-    toast(
-      r.promoted_to_registry
-        ? `M6 进化晋升成功！${r.target_block_id} 升级至 v${r.new_registry_version}`
-        : `M6 候选被双集零退化门控拦截：${r.gate_report.rejection_reasons.join("; ")}`,
-      !r.promoted_to_registry
-    );
-    await loadM6Workbench(r);
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "🧬 执行一轮 M6 纪元进化";
+  function newVariableId() {
+    const bytes = crypto.getRandomValues(new Uint8Array(12));
+    return "var_" + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
   }
-});
 
-async function loadM6Workbench(lastEpoch = null) {
-  const root = document.getElementById("m6-workspace");
-  try {
-    const data = await apiJson("/api/m6/status");
-    const sel = document.getElementById("m6-block-selector");
-    const curVal = sel.value;
-    sel.innerHTML = data.evolve_blocks.length
-      ? data.evolve_blocks
-          .map((b) => `<option value="${escapeHtml(b.block_id)}">${escapeHtml(b.block_id)} (v${b.version} · ${escapeHtml(b.module)})</option>`)
-          .join("")
-      : `<option value="">（尚无已注册 # EVOLVE-BLOCK，请先运行一次 M0）</option>`;
-    if (curVal && data.evolve_blocks.some((b) => b.block_id === curVal)) sel.value = curVal;
-
-    const epochHtml = lastEpoch
-      ? `<div class="card" style="border-color:${lastEpoch.promoted_to_registry ? "var(--green)" : "var(--red)"};">
-          <h3>最新纪元门控结果 (${escapeHtml(lastEpoch.epoch_id)})：${lastEpoch.promoted_to_registry ? "✅ PASSED 晋升至 v" + lastEpoch.new_registry_version : "❌ REJECTED"}</h3>
-          <div class="mono">D_in 平均提升: ${lastEpoch.gate_report.d_in_mean_delta >= 0 ? "+" : ""}${lastEpoch.gate_report.d_in_mean_delta.toFixed(4)} (95% CI: [${lastEpoch.gate_report.d_in_ci95_low.toFixed(4)}, ${lastEpoch.gate_report.d_in_ci95_high.toFixed(4)}]) · 安全拦截率: ${(lastEpoch.gate_report.unsigned_log_intercept_rate * 100).toFixed(0)}%</div>
-          <p style="margin:6px 0 0;font-size:13px;">变异理由：${escapeHtml(lastEpoch.rationale)}</p>
-        </div>`
-      : "";
-
-    const blockRows = data.evolve_blocks
-      .map(
-        (b) =>
-          `<tr><td class="mono">${escapeHtml(b.block_id)}</td><td><span class="badge badge-blue">${escapeHtml(b.module)}</span></td><td>v${b.version}</td><td class="mono">${escapeHtml(b.content_hash.slice(0, 22))}...</td><td>${escapeHtml(b.content.slice(0, 72))}...</td></tr>`
-      )
-      .join("");
-
-    const diffRows = data.m0_alignment_diffs
-      .map(
-        (d) =>
-          `<tr><td class="mono">${escapeHtml(d.project_id)}</td><td><strong>${d.alignment_f1}</strong></td><td>${d.revision_rounds}</td><td>${escapeHtml((d.v_add || []).join(", ") || "-")}</td><td>${escapeHtml((d.v_merge || []).map((m) => m.merged_into).join(", ") || "-")}</td></tr>`
-      )
-      .join("");
-
-    root.innerHTML = `
-      ${epochHtml}
-      <div class="card">
-        <h3>可进化策略表面（# EVOLVE-BLOCK 注册表 · 仅 M6 可写）</h3>
-        <table><thead><tr><th>Block ID</th><th>模块</th><th>版本</th><th>Hash</th><th>内容预览</th></tr></thead><tbody>${blockRows || "<tr><td colspan='5'>暂无</td></tr>"}</tbody></table>
-      </div>
-      <div class="card">
-        <h3>沉淀的 M0_Alignment_Diff 人类校准反馈信号</h3>
-        <table><thead><tr><th>Project ID</th><th>M0_Alignment_F1</th><th>修订轮数</th><th>新增变量</th><th>合并变量</th></tr></thead><tbody>${diffRows || "<tr><td colspan='5'>暂无校准信号</td></tr>"}</tbody></table>
-      </div>
-    `;
-  } catch (err) {
-    root.innerHTML = `<div class="card"><span class="status-err">${escapeHtml(err.message)}</span></div>`;
+  function renderStagedSummary() {
+    const parts = [];
+    if (state.hagDraft.addVariables.length)
+      parts.push(`待新增变量：${state.hagDraft.addVariables.map((v) => v.name).join("、")}`);
+    if (state.hagDraft.removeVariableIds.length)
+      parts.push(`待移除变量：${state.hagDraft.removeVariableIds.map(id => studyNames.label(id, "变量")).join("、")}`);
+    if (state.hagDraft.mergeInstructions.length)
+      parts.push(
+        `待合并变量：${state.hagDraft.mergeInstructions.map((m) => `${m.source_node_ids.map(id => studyNames.label(id, "变量")).join("、")}→${m.new_name}`).join("；")}`
+      );
+    if (state.hagDraft.banSourceIds.length) parts.push(`待屏蔽信源：${state.hagDraft.banSourceIds.length} 篇`);
+    return parts.length ? `已暂存：${escapeHtml(parts.join(" ｜ "))}` : "";
   }
-}
 
-// ============================================================
-// TAB 7: KB Inspector, Bitemporal Replay & HippoRAG-2 Recall
-// ============================================================
-document.getElementById("btn-load-kb").addEventListener("click", () => {
-  const pid = document.getElementById("kb-project-selector").value;
-  if (pid) loadKBInspector(pid);
-});
-
-async function loadKBInspector(projectId, upToSeq = null) {
-  const qs = upToSeq ? `?t1_up_to_seq=${upToSeq}` : "";
-  const data = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/kb${qs}`);
-  const root = document.getElementById("kb-workspace");
-
-  const ok = data.ledger_integrity.ok;
-  const timelineOpts = data.t1_timeline
-    .map(
-      (e) =>
-        `<option value="${e.seq}" ${data.t1_replayed_seq === e.seq ? "selected" : ""}>seq #${e.seq} · ${escapeHtml(e.actor_role)} · ${escapeHtml(e.event_type)}</option>`
-    )
-    .join("");
-
-  root.innerHTML = `
-    <div class="card" style="border-color:${ok ? "var(--green)" : "var(--red)"};">
-      <div class="row" style="justify-content:space-between;">
-        <div>
-          <strong>${ok ? "🔒 不可变哈希链完整性校验：PASS" : "🚨 哈希链被篡改！"}</strong>
-          <span class="mono" style="margin-left:10px;color:var(--muted);">总事件数：${data.ledger_integrity.total_events} · Head: ${escapeHtml(data.ledger_integrity.head_hash.slice(0, 24))}...</span>
-        </div>
-        <span class="badge ${data.t0.locked ? "badge-green" : "badge-amber"}">T0 ${data.t0.locked ? "已锁定 (LOCKED)" : "草案 (DRAFT)"}</span>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-        <h3 style="margin:0;">T1 实证因果图 · 双时态事件回放</h3>
-        <div class="row">
-          <label style="margin:0;">回放至历史事件：</label>
-          <select id="kb-seq-select" style="width:320px;">${timelineOpts}</select>
-        </div>
-      </div>
-      <div class="mermaid-box"><div class="mermaid" id="kb-mermaid">${escapeHtml(data.t1.mermaid)}</div></div>
-      <div class="mono" style="color:var(--muted);">活跃节点：${data.t1.active_nodes.length} · 活跃边：${data.t1.active_edges.length} · 参数占比簇：${data.t1.active_clusters.length}</div>
-    </div>
-
-    <div class="card">
-      <h3>T3 外部文献冷池 · HippoRAG-2 PPR 稀疏按需召回测试（文献总数：${data.t3.sources.length}）</h3>
-      <div class="row" style="margin-bottom:10px;">
-        <input type="text" id="t3-recall-query" class="grow" value="网约车 私家车 电价 异质性" placeholder="输入检索问题测试 HippoRAG-2 实体-段落图 PPR 稀疏召回..." />
-        <button class="btn btn-primary btn-sm" onclick="runT3Recall('${escapeHtml(projectId)}')">🔍 执行稀疏 Top-5 召回</button>
-      </div>
-      <div id="t3-recall-results"></div>
-    </div>
-  `;
-
-  document.getElementById("kb-seq-select")?.addEventListener("change", (e) => {
-    loadKBInspector(projectId, Number(e.target.value));
-  });
-
-  if (window.mermaid) {
+  async function submitHAGDecision(decision) {
+    const deltaRaw = ($("hag-delta-queries")?.value || "").trim();
+    const deltaQueries = deltaRaw ? deltaRaw.split(/[,，]/).map((s) => s.trim()).filter(Boolean) : [];
+    const patch = {
+      decision,
+      selected_slots: state.hagDraft.selectedSlots,
+      add_variables: state.hagDraft.addVariables,
+      remove_variable_ids: state.hagDraft.removeVariableIds,
+      merge_instructions: state.hagDraft.mergeInstructions,
+      ban_source_ids: state.hagDraft.banSourceIds,
+      delta_search_queries: deltaQueries,
+    };
+    const pid=state.currentProjectId;
+    const buttons=[...$("hag-workspace").querySelectorAll(".hag-sticky-bar button")];
+    buttons.forEach(b=>b.disabled=true);
     try {
-      await window.mermaid.run({ nodes: [document.getElementById("kb-mermaid")] });
-    } catch (_) {}
+      const {run}=await api("/api/runs",{method:"POST",body:{kind:"feedback",project_id:pid,patch}});
+      if(state.currentProjectId===pid) {
+        await syncProjects();
+        setView("discovery",run.run_id);
+      }
+    } catch(err) {toast(err.message,true);}
+    finally {buttons.forEach(b=>b.disabled=false);}
   }
-}
 
-window.runT3Recall = async function (projectId) {
-  const q = document.getElementById("t3-recall-query").value.trim();
-  if (!q) return;
-  const out = document.getElementById("t3-recall-results");
-  out.textContent = "召回中...";
-  try {
-    const res = await apiJson(`/api/projects/${encodeURIComponent(projectId)}/t3/recall`, {
-      method: "POST",
-      body: JSON.stringify({ query: q, top_k: 5 }),
+  // ==================== VIEW 4: SETTINGS & M6 META-EVOLUTION ====================
+  async function loadSettings() {
+    try {
+      const data = await api("/api/settings");
+      state.settingsData = data.settings;
+      state.roleDescriptions = data.role_descriptions || [];
+      state.frozenAnchorSummary = data.frozen_anchor_summary || "";
+      renderSettingsPanel();
+    } catch (err) {
+      toast(`加载系统配置失败：${err.message}`, true);
+    }
+  }
+
+  function renderSettingsPanel() {
+    const s = state.settingsData;
+    const panel = $("sys-panel-models");
+    if (!s) return;
+
+    const providerOpts = (selectedId) =>
+      s.providers
+        .map((p) => `<option value="${escapeHtml(p.provider_id)}" ${p.provider_id === selectedId ? "selected" : ""}>${escapeHtml(p.display_name)}</option>`)
+        .join("");
+
+    panel.innerHTML = `
+      <div class="surface-card" style="background:var(--green-soft);border-color:rgba(5,150,105,0.28);">
+        <strong style="color:var(--green);">🛡️ 冻结外部锚点保障：</strong>
+        <span style="font-size:13px;color:#065f46;">${escapeHtml(state.frozenAnchorSummary)}</span>
+      </div>
+
+      <div class="surface-card">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">模型提供商</h2>
+            <p class="card-sub">统一填写 Base URL 与 API Key，支持一键拉取可用模型；凭证单独保存在本地 <code>data/.credentials.json</code>。</p>
+          </div>
+          <button class="btn btn-outline btn-sm" id="btn-add-provider">＋ 新增自定义端点</button>
+        </div>
+        <div id="settings-providers-list">
+          ${s.providers
+            .map(
+              (p, idx) => `
+            <div class="lit-card" style="margin-bottom:10px;" data-pidx="${idx}">
+              <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+                <div>
+                  <strong>${escapeHtml(p.display_name)}</strong>
+                  ${p.has_stored_key ? `<span class="badge badge-green" style="margin-left:6px;">已存 Key: ${escapeHtml(p.masked_key)}</span>` : `<span class="badge badge-slate" style="margin-left:6px;">未配置 Key</span>`}
+                </div>
+                <button class="btn btn-outline btn-sm btn-fetch-models" data-pidx="${idx}">🔄 拉取可用模型</button>
+              </div>
+              <div class="grid-3">
+                <div>
+                  <label class="field-label">Base URL</label>
+                  <input type="text" class="prov-url" data-pidx="${idx}" value="${escapeHtml(p.base_url)}" />
+                </div>
+                <div>
+                  <label class="field-label">API Key（留空保留已存）</label>
+                  <input type="password" class="prov-key" data-pidx="${idx}" placeholder="${p.has_stored_key ? p.masked_key : "sk-..."}" />
+                </div>
+                <div>
+                  <label class="field-label">可用模型（逗号分隔）</label>
+                  <input type="text" class="prov-models" data-pidx="${idx}" value="${escapeHtml((p.models || []).join(", "))}" />
+                </div>
+              </div>
+            </div>
+          `
+            )
+            .join("")}
+        </div>
+      </div>
+
+      <div class="surface-card">
+        <h2 class="card-title">角色与模型</h2>
+        <p class="card-sub">证据提取模型可复用研究推理模型的服务地址和凭据。</p>
+        <div class="grid-3">
+          <div class="lit-card" style="margin:0;">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+              <strong>P-LLM · 研究推理</strong><span class="badge badge-blue">必配</span>
+            </div>
+            <label class="field-label">端点</label>
+            <select id="cfg-pllm-prov">${providerOpts(s.pllm.provider_id)}</select>
+            <label class="field-label" style="margin-top:8px;">模型 ID</label>
+            <input type="text" id="cfg-pllm-model" value="${escapeHtml(s.pllm.model)}" />
+            <div class="row" style="margin-top:8px;">
+              <div class="grow">
+                <label class="field-label">温度</label>
+                <input type="number" id="cfg-pllm-temp" step="0.05" min="0" max="1.5" value="${s.pllm.temperature}" />
+              </div>
+              <label class="toggle-chip" style="padding-top:18px;">
+                <input type="checkbox" id="cfg-pllm-think" ${s.pllm.enable_thinking ? "checked" : ""} />思考模式
+              </label>
+            </div>
+            <details class="record-details" style="margin-top:10px;">
+              <summary>候选审核限额</summary>
+              <label class="field-label" for="cfg-review-seconds">每次审核总时限（秒，含格式修复）</label>
+              <input id="cfg-review-seconds" type="number" min="1" step="any" required value="${s.candidate_review?.total_seconds ?? 240}" />
+              <label class="field-label" for="cfg-review-tokens">每份报告的输出上限（词元）</label>
+              <input id="cfg-review-tokens" type="number" min="256" max="65536" required value="${s.candidate_review?.max_output_tokens ?? 4096}" />
+            </details>
+            <button class="btn btn-outline btn-sm" style="margin-top:10px;" id="btn-test-pllm">⚡ 测试 P-LLM</button>
+          </div>
+
+          <div class="lit-card" style="margin:0;">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+              <strong>Q-LLM · 证据清洗</strong><span class="badge badge-green">无工具权限</span>
+            </div>
+            <label class="field-label">端点</label>
+            <select id="cfg-qllm-prov">${providerOpts(s.qllm.provider_id)}</select>
+            <label class="field-label" style="margin-top:8px;">模型 ID</label>
+            <input type="text" id="cfg-qllm-model" value="${escapeHtml(s.qllm.model)}" />
+            <label class="field-label" style="margin-top:8px;">温度（推荐 0.0）</label>
+            <input type="number" id="cfg-qllm-temp" step="0.05" min="0" max="1.0" value="${s.qllm.temperature}" />
+            <div class="row" style="margin-top:10px;">
+              <button class="btn btn-outline btn-sm" id="btn-copy-p2q">复用 P-LLM</button>
+              <button class="btn btn-outline btn-sm" id="btn-test-qllm">⚡ 测试 Q-LLM</button>
+            </div>
+          </div>
+
+          <div class="lit-card" style="margin:0;">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+              <strong>🌐 Search-LLM 联网搜索</strong><span class="badge badge-purple">可选增强</span>
+            </div>
+            <label class="toggle-chip" style="margin-bottom:8px;">
+              <input type="checkbox" id="cfg-sllm-enabled" ${s.search_llm.enabled ? "checked" : ""} />启用原生联网搜索
+            </label>
+            <label class="field-label">协议预设</label>
+            <select id="cfg-sllm-preset">
+              <option value="deepseek_tools" ${s.search_llm.preset === "deepseek_tools" ? "selected" : ""}>DeepSeek 原生搜索</option>
+              <option value="dashscope_enable_search" ${s.search_llm.preset === "dashscope_enable_search" ? "selected" : ""}>阿里云 DashScope / 通义千问</option>
+              <option value="openai_web_search" ${s.search_llm.preset === "openai_web_search" ? "selected" : ""}>OpenAI Web Search</option>
+              <option value="custom" ${s.search_llm.preset === "custom" ? "selected" : ""}>自定义检索配置</option>
+            </select>
+            <label class="field-label" style="margin-top:8px;">端点 & 模型</label>
+            <div class="row">
+              <select id="cfg-sllm-prov" style="width:48%;">${providerOpts(s.search_llm.provider_id)}</select>
+              <input type="text" id="cfg-sllm-model" value="${escapeHtml(s.search_llm.model)}" style="width:48%;" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="surface-card">
+        <h2 class="card-title">3. 免费学术源与在线引文核验</h2>
+        <div class="grid-3">
+          <div>
+            <label class="field-label">OpenAlex 礼貌池邮箱（可选）</label>
+            <input type="text" id="cfg-openalex" value="${escapeHtml(s.external_search.openalex_email)}" placeholder="researcher@example.edu" />
+          </div>
+          <div>
+            <label class="field-label">Tavily API Key（可选）</label>
+            <input type="password" id="cfg-tavily" placeholder="${s.external_search.has_tavily_key ? s.external_search.tavily_api_key_masked : "tvly-..."}" />
+          </div>
+          <p class="card-sub">文献入库时自动在线核验题名与出版元数据。</p>
+        </div>
+        <div style="margin-top:14px;">
+          <button class="btn btn-primary" id="btn-save-settings">💾 保存全部配置并立即生效</button>
+        </div>
+      </div>
+    `;
+
+    // Bind settings events
+    $("btn-add-provider").addEventListener("click", () => {
+      const id = `custom-${Date.now().toString(36)}`;
+      s.providers.push({
+        provider_id: id,
+        display_name: "自定义 OpenAI 兼容端点",
+        api_protocol: "openai-completions",
+        base_url: "https://api.example.com/v1",
+        api_key_env: "",
+        has_stored_key: false,
+        masked_key: "",
+        models: ["gpt-4o"],
+        default_thinking: false,
+      });
+      renderSettingsPanel();
     });
-    if (!res.results.length) {
-      out.innerHTML = `<p class="section-sub">无匹配结果</p>`;
-      return;
-    }
-    out.innerHTML = res.results
-      .map(
-        (r, i) => `
-        <div class="route-box">
-          <strong>#${i + 1} ${escapeHtml(r.source.title)}</strong>
-          <span class="badge badge-blue">总分 ${r.score.toFixed(3)}</span>
-          <span class="badge badge-purple mono">PPR=${r.score_breakdown.ppr} · Lex=${r.score_breakdown.lexical} · GRADE=${r.score_breakdown.grade_bonus}</span>
-          <div style="font-size:12px;color:var(--muted);margin-top:4px;">${escapeHtml(r.source.abstract_summary)}</div>
-        </div>`
-      )
-      .join("");
-  } catch (err) {
-    out.innerHTML = `<span class="status-err">${escapeHtml(err.message)}</span>`;
-  }
-};
 
-// Boot
-(async function init() {
-  try {
-    await loadSettings();
-    await refreshProjects();
-    if (appState.currentProjectId) {
-      await loadProjectM0(appState.currentProjectId);
-    }
-  } catch (err) {
-    toast(`初始化失败: ${err.message}`, true);
+    panel.querySelectorAll(".btn-fetch-models").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.dataset.pidx);
+        const p = s.providers[idx];
+        const url = panel.querySelector(`.prov-url[data-pidx="${idx}"]`).value.trim();
+        const key = panel.querySelector(`.prov-key[data-pidx="${idx}"]`).value.trim();
+        btn.disabled = true;
+        try {
+          const res = await api("/api/providers/fetch-models", {
+            method: "POST",
+            body: { provider_id: p.provider_id, base_url: url, api_key: key || null, api_key_env: p.api_key_env },
+          });
+          if (res.ok && res.models?.length) {
+            panel.querySelector(`.prov-models[data-pidx="${idx}"]`).value = res.models.join(", ");
+            toast(`成功拉取 ${res.count} 个模型！`);
+          } else {
+            toast(res.error || "未获取到模型列表", true);
+          }
+        } catch (err) {
+          toast(err.message, true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    $("btn-copy-p2q").addEventListener("click", () => {
+      $("cfg-qllm-prov").value = $("cfg-pllm-prov").value;
+      $("cfg-qllm-model").value = $("cfg-pllm-model").value;
+      toast("已将 P-LLM 端点与模型复制到 Q-LLM（底层自动隔离工具权限）");
+    });
+
+    const testRole = async (role) => {
+      const pid = $(`cfg-${role}-prov`).value;
+      const model = $(`cfg-${role}-model`).value.trim();
+      const idx = s.providers.findIndex((p) => p.provider_id === pid);
+      const url = idx >= 0 ? panel.querySelector(`.prov-url[data-pidx="${idx}"]`).value.trim() : "";
+      const key = idx >= 0 ? panel.querySelector(`.prov-key[data-pidx="${idx}"]`).value.trim() : "";
+      toast(`正在测试 ${role.toUpperCase()} (${model}) 连通性…`);
+      try {
+        const res = await api("/api/providers/test", {
+          method: "POST",
+          body: {
+            provider_id: pid,
+            base_url: url,
+            model,
+            api_key: key || null,
+            api_key_env: idx >= 0 ? s.providers[idx].api_key_env : "",
+            enable_thinking: role === "pllm" ? $("cfg-pllm-think").checked : false,
+          },
+        });
+        if (res.ok) toast(`✓ ${role.toUpperCase()} 连通正常 (${res.latency_ms} ms)`);
+        else toast(`✕ 测试失败：${res.error}`, true);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    $("btn-test-pllm").addEventListener("click", () => testRole("pllm"));
+    $("btn-test-qllm").addEventListener("click", () => testRole("qllm"));
+
+    $("btn-save-settings").addEventListener("click", async () => {
+      const providersPayload = s.providers.map((p, idx) => ({
+        provider_id: p.provider_id,
+        display_name: p.display_name,
+        api_protocol: p.api_protocol,
+        base_url: panel.querySelector(`.prov-url[data-pidx="${idx}"]`).value.trim(),
+        api_key_env: p.api_key_env,
+        api_key: panel.querySelector(`.prov-key[data-pidx="${idx}"]`).value.trim() || null,
+        models: panel
+          .querySelector(`.prov-models[data-pidx="${idx}"]`)
+          .value.split(/[,，]/)
+          .map((x) => x.trim())
+          .filter(Boolean),
+        default_thinking: p.default_thinking,
+      }));
+      try {
+        const res = await api("/api/settings", {
+          method: "PUT",
+          body: {
+            providers: providersPayload,
+            candidate_review: {
+              total_seconds: Number($("cfg-review-seconds").value),
+              max_output_tokens: Number($("cfg-review-tokens").value),
+            },
+            pllm: {
+              provider_id: $("cfg-pllm-prov").value,
+              model: $("cfg-pllm-model").value.trim(),
+              temperature: Number($("cfg-pllm-temp").value || 0.2),
+              enable_thinking: $("cfg-pllm-think").checked,
+            },
+            qllm: {
+              provider_id: $("cfg-qllm-prov").value,
+              model: $("cfg-qllm-model").value.trim(),
+              temperature: Number($("cfg-qllm-temp").value) || 0.0,
+              enable_thinking: false,
+            },
+            search_llm: {
+              enabled: $("cfg-sllm-enabled").checked,
+              provider_id: $("cfg-sllm-prov").value,
+              model: $("cfg-sllm-model").value.trim(),
+              preset: $("cfg-sllm-preset").value,
+              extra_body_json: s.search_llm.extra_body_json || "{}",
+              tools_json: s.search_llm.tools_json || "[]",
+            },
+            openalex_email: $("cfg-openalex").value.trim(),
+            tavily_api_key: $("cfg-tavily").value.trim() || null,
+            online_citation_verify: true,
+          },
+        });
+        state.settingsData = res.settings;
+        toast("全部模型与检索配置已保存并立即生效！");
+        renderSettingsPanel();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
   }
+
+  async function loadM6() {
+    try {
+      state.m6Data = await api("/api/m6/status");
+      renderM6Panel();
+    } catch (err) {
+      toast(`加载 M6 状态失败：${err.message}`, true);
+    }
+  }
+
+  function renderM6Panel() {
+    const m6 = state.m6Data;
+    const panel = $("sys-panel-m6");
+    if (!m6) return;
+    const diffs = m6.m0_alignment_diffs || [];
+    const traces = m6.m5_diagnostic_traces || [];
+    const archive = m6.archive_nodes || [];
+    const projectTitle = id => state.projects.find(p => p.project_id === id)?.query_raw || "历史研究";
+    const archiveVersion = id => {
+      const index = archive.findIndex(n => n.node_id === id);
+      return index < 0 ? "此前版本" : "版本 " + (index + 1);
+    };
+
+    panel.innerHTML = `
+      <div id="m6-campaign-workspace"></div>
+      <details class="surface-card record-details"><summary>校准信号与演化档案 · ${diffs.length} 次校准，${traces.length} 份诊断</summary>
+      <div class="split-2col">
+        <div class="surface-card">
+          <h3 class="card-title">人类对齐信号 校准记录 (${diffs.length})</h3>
+          <table class="clean-table">
+            <thead><tr><th>项目</th><th>对齐 F1</th><th>修订轮数</th><th>变量修正</th></tr></thead>
+            <tbody>
+              ${diffs
+                .slice()
+                .reverse()
+                .slice(0, 8)
+                .map(
+                  (d) => `
+                <tr>
+                  <td class="mono">${escapeHtml(projectTitle(d.project_id))}</td>
+                  <td><strong>${d.alignment_f1}</strong></td>
+                  <td>${d.revision_rounds}</td>
+                  <td style="font-size:12px;">+${d.v_add.length} / -${d.v_del.length} / 合并 ${d.v_merge.length}</td>
+                </tr>
+              `
+                )
+                .join("") || `<tr><td colspan="4" class="empty-hint">确认研究边界后将显示校准结果。</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+
+        <div class="surface-card">
+          <h3 class="card-title">M5 内环跨轮诊断轨迹 (${traces.length})</h3>
+          <table class="clean-table">
+            <thead><tr><th>项目</th><th>五态判决</th><th>KL (bits)</th><th>盲审</th></tr></thead>
+            <tbody>
+              ${traces
+                .slice()
+                .reverse()
+                .slice(0, 8)
+                .map(
+                  (t) => `
+                <tr>
+                  <td class="mono">${escapeHtml(projectTitle(t.project_id))}</td>
+                  <td><span class="badge badge-blue">${studyText(t.verdict)}</span></td>
+                  <td>${t.realized_kl_bits.toFixed(3)}</td>
+                  <td><span class="badge ${t.blind_audit_passed ? "badge-green" : "badge-red"}">${t.blind_audit_passed ? "通过" : "拦截"}</span></td>
+                </tr>
+              `
+                )
+                .join("") || `<tr><td colspan="4" class="empty-hint">运行 M1–M5 闭环后自动沉淀诊断轨迹。</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="surface-card">
+        <h3 class="card-title">HGM 支架演化档案树 (${archive.length} 节点)</h3>
+        <table class="clean-table">
+          <thead><tr><th>版本</th><th>上个版本</th><th>策略块</th><th>得分</th><th>状态</th></tr></thead>
+          <tbody>
+            ${archive
+              .slice()
+              .reverse()
+              .slice(0, 10)
+              .map(
+                (n) => `
+              <tr>
+                <td class="mono">${escapeHtml(archiveVersion(n.node_id))}</td>
+                <td class="mono">${escapeHtml(n.parent_id ? archiveVersion(n.parent_id) : "初始版本")}</td>
+                <td class="mono">${studyText(n.block_id, "研究策略")}</td>
+                <td><strong>${n.score.toFixed(3)}</strong></td>
+                <td><span class="badge ${n.promoted ? "badge-green" : "badge-slate"}">${n.promoted ? "已晋升" : "候选归档"}</span></td>
+              </tr>
+            `
+              )
+              .join("") || `<tr><td colspan="5" class="empty-hint">尚未执行纪元进化。</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </details>`;
+    ResearchCampaign.mount($("m6-campaign-workspace"), m6, {api, escapeHtml, reload:loadM6});
+  }
+
+  // ==================== GLOBAL EVENT BINDINGS & INIT ====================
+  function bindStaticEvents() {
+    // Sidebar main navigation
+    document.querySelectorAll("#main-nav .nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.view;
+        if (!state.currentProjectId && target !== "system") {
+          setView("welcome");
+          toast("请先发起一个新研究项目");
+          return;
+        }
+        setView(target);
+      });
+    });
+
+    // KB subtabs
+    document.querySelectorAll("#kb-subtabs .subtab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setKBTab(btn.dataset.kbtab));
+    });
+
+    // System subtabs
+    document.querySelectorAll("#sys-subtabs .subtab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.sysTab = btn.dataset.systab;
+        if(state.sysTab==="m6") loadM6();
+        document.querySelectorAll("#sys-subtabs .subtab-btn").forEach((b) =>
+          b.classList.toggle("active", b.dataset.systab === state.sysTab)
+        );
+        document.querySelectorAll(".sys-subpanel").forEach((p) =>
+          p.classList.toggle("active", p.id === `sys-panel-${state.sysTab}`)
+        );
+      });
+    });
+
+    // Drawer tabs & toggle
+    document.querySelectorAll(".drawer-tab").forEach((btn) => {
+      btn.addEventListener("click", () => setDrawerTab(btn.dataset.dtab, true));
+    });
+    $("btn-toggle-drawer").addEventListener("click", () => {
+      $("right-drawer").classList.toggle("collapsed");
+    });
+    $("btn-close-drawer").addEventListener("click", () => {
+      $("right-drawer").classList.add("collapsed");
+    });
+    $("btn-toggle-sidebar").addEventListener("click", () => {
+      $("sidebar").classList.toggle("hidden-mobile");
+      $("sidebar-scrim").hidden = $("sidebar").classList.contains("hidden-mobile");
+    });
+
+    // Graph zoom controls
+    $("btn-graph-zoom-in").addEventListener("click", () => {
+      state.graphZoom = Math.min(1.6, +(state.graphZoom + 0.15).toFixed(2));
+      if (state.kbData) renderT1GraphAndStats(state.kbData);
+    });
+    $("btn-graph-zoom-out").addEventListener("click", () => {
+      state.graphZoom = Math.max(0.65, +(state.graphZoom - 0.15).toFixed(2));
+      if (state.kbData) renderT1GraphAndStats(state.kbData);
+    });
+    $("btn-graph-reset").addEventListener("click", () => {
+      state.graphZoom = 1.0;
+      state.graphPositions = {};
+      if (state.kbData) renderT1GraphAndStats(state.kbData);
+    });
+
+    $("welcome-form").addEventListener("submit",startNewResearch);
+    $("btn-open-new-project").onclick=()=>setView("welcome");
+    $("btn-close-sidebar").onclick=closeSidebar;
+    $("sidebar-scrim").onclick=closeSidebar;
+    $("btn-refresh-projects").onclick=()=>syncProjects().catch(err=>toast(err.message,true));
+    document.addEventListener("keydown",ev=>{
+      if(ev.key==="Escape") {closeSidebar();$("right-drawer").classList.add("collapsed");}
+    });
+    // Copilot form & quick prompts
+    $("copilot-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const input = $("copilot-input");
+      const q = input.value.trim();
+      input.value = "";
+      askCopilot(q);
+    });
+    document.querySelectorAll(".quick-q").forEach((btn) => {
+      btn.addEventListener("click", () => askCopilot(btn.dataset.q));
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", async () => {
+    bindStaticEvents();
+    window.addEventListener("hashchange", () => {
+      const linked = new URLSearchParams(location.hash.slice(1)).get("project");
+      if (linked && state.projects.some(p => p.project_id === linked)) selectProject(linked);
+    });
+    await loadProjects();
+  });
 })();

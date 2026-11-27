@@ -100,3 +100,20 @@ def test_prior_shift_deduplicator_dual_condition_and_js_divergence() -> None:
     assert rep_shift.all_passed is True
     assert rep_shift.candidate_checks[0].min_probe_js_bits is not None
     assert rep_shift.candidate_checks[0].min_probe_js_bits > 0.05
+
+
+def test_conditional_probe_preserves_absolute_probabilities_and_rejects_internal_normalization():
+    from rsi.m2.prior_sandbox import PriorSyntaxSandbox
+    from rsi.types import CallerContext, ModuleRole
+    sandbox = PriorSyntaxSandbox()
+    ctx = CallerContext(role=ModuleRole.M2)
+    header = "def sample_prior_predictive(probe_design,n_samples=200,seed=42):\n    return "
+    def check(expression, mode="conditional_binary"):
+        return sandbox.check_model(ctx, "H", header+expression, [[0],[1],[2]], response_mode=mode)
+    assert check("[min(1,r[0]/2) for r in probe_design]").probe_predictive_dist == [0,0.5,1]
+    assert check("[0 for r in probe_design]").passed and check("[1 for r in probe_design]").passed
+    assert not check("[1.01 for r in probe_design]").passed
+    assert not check("[-0.01 for r in probe_design]").passed
+    assert not check("[1/len(probe_design) for r in probe_design]").passed
+    assert check("[1/len(probe_design) for r in probe_design]", "categorical").passed
+    assert not check("[1,0]").passed

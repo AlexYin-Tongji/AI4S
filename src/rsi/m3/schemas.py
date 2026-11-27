@@ -62,6 +62,12 @@ class M3RunRequest(BaseModel):
     notes: str = ""
 
 
+class RejectedExperimentDesigns(BaseModel):
+    hypothesis_set_id: str
+    all_scored_candidates: List[ScoredDesignCandidate]
+    reason: str
+
+
 class SignedEmpiricalProtocol(BaseModel):
     """Frozen M3 -> M4 handoff contract selected strictly by deterministic BOED engine."""
 

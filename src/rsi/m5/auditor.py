@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Dict, List
 
@@ -42,26 +43,38 @@ class SingleClaimBlindAuditor:
         bf_best_vs_null: float,
         bf_best_vs_second: float,
         rewrite_feedback: str = "",
+        scored_telemetry_ids: list[str] | None = None,
     ) -> ExplanationDraft:
-        stats_json = json.dumps(
-            {
-                "posterior_probs": posterior_probs,
-                "bf_best_vs_null": round(bf_best_vs_null, 4),
-                "bf_best_vs_second": round(bf_best_vs_second, 4),
-                "ppc_pvals_mechanistic": telemetry.ppc_pvals_mechanistic,
-                "ri_estimates": [r.model_dump() for r in telemetry.ri_estimates],
-                "max_ri_hdi_width": telemetry.max_ri_hdi_width,
-                "metrics": telemetry.metrics,
-            },
-            ensure_ascii=False,
-        )
+        stats = {
+            "posterior_probs": posterior_probs,
+            "ppc_pvals_mechanistic": telemetry.ppc_pvals_mechanistic,
+            "ri_estimates": [r.model_dump() for r in telemetry.ri_estimates],
+            "max_ri_hdi_width": telemetry.max_ri_hdi_width,
+            "metrics": {k: v for k, v in telemetry.metrics.items() if not k.endswith("_hashes")},
+            "posterior_scored_telemetry_ids": scored_telemetry_ids or [],
+            "n_train": telemetry.n_train, "n_holdout": telemetry.n_holdout,
+            "per_hypothesis_log_likelihoods": telemetry.per_hypothesis_log_likelihoods,
+        }
+        if posterior_probs:
+            stats.update(bf_best_vs_null=round(bf_best_vs_null, 4),
+                         bf_best_vs_second=round(bf_best_vs_second, 4))
+        stats_json = json.dumps(stats, ensure_ascii=False)
         prompt = (
+            "解释与可核查的主张供研究者阅读。请按研究变量、指标和候选机理的可读名称叙述，保留数值和单位；"
+            "用于核验的字段键和模型标识保存在结构化引用中。\n"
             f"M2 预注册假设群 ({hset.hypothesis_set_id})：\n"
             + "\n".join(f"- {h.hid} ({h.role.value}): {h.summary}" for h in hset.competing_hypotheses)
             + f"\n\nM4 宿主签名统计摘要：\n{stats_json}"
         )
         if rewrite_feedback:
             prompt += f"\n\n上轮盲审打回意见（必须修正，删除或纠正不被支持的主张）：\n{rewrite_feedback}"
+        if telemetry.metrics.get("data_source") == "preregistered_model_simulation":
+            prompt += "\n这是模型条件仿真，只解释设计矩阵下的预测差异、JS 散度和种子敏感性。没有独立观测、实证后验或可解释的贝叶斯因子；指出后续需要何种观测来区分候选。"
+        elif telemetry.metrics.get("data_source") == "computational_experiment":
+            if posterior_probs:
+                prompt += "\n这是已执行并经冻结锚点评分的计算仿真实验（IN_SILICO）。请严格依据签名统计字段解释仿真测量值、后验概率、贝叶斯因子、PPC 检验与效应区间，并明确指出结论适用于已声明的仿真模型公理与参数空间。"
+            else:
+                prompt += "\n这是已执行的数值实验。解释签名的指标定义、各条件的测量值和复现信息，区分实验系统内的结论和仍需外部观测检验的主张，提出下一组可区分竞争机理的条件。"
 
         return await self.llm.privileged.complete_structured(
             system_prompt=M5_EXPLAINER_SYSTEM,
@@ -77,6 +90,8 @@ class SingleClaimBlindAuditor:
         posterior_probs: Dict[str, float],
         claims: List[AtomicClaim],
         rewrite_rounds_used: int = 0,
+        scored_telemetry_ids: list[str] | None = None,
+        bayes_factors: Dict[str, float] | None = None,
     ) -> BlindAuditReport:
         """Issue one completely independent, tool-free call per atomic claim (eliminates sycophancy)."""
         prereg_summary = {
@@ -99,12 +114,14 @@ class SingleClaimBlindAuditor:
             "has_structured_residual": telemetry.has_structured_residual,
             "ri_estimates": [r.model_dump() for r in telemetry.ri_estimates],
             "max_ri_hdi_width": telemetry.max_ri_hdi_width,
-            "metrics": telemetry.metrics,
+            "metrics": {k: v for k, v in telemetry.metrics.items() if not k.endswith("_hashes")},
+            "posterior_scored_telemetry_ids": scored_telemetry_ids or [],
+            "n_train": telemetry.n_train, "n_holdout": telemetry.n_holdout,
+            "per_hypothesis_log_likelihoods": telemetry.per_hypothesis_log_likelihoods,
         }
+        host_stats_summary.update(bayes_factors or {})
 
-        verdicts: List[ClaimAuditVerdict] = []
-        for claim in claims:
-            # Isolated single-claim verification through tool-free Q-LLM channel
+        async def _audit_single(claim: AtomicClaim) -> ClaimAuditVerdict:
             payload_text = json.dumps(
                 {
                     "m2_preregistration_summary": prereg_summary,
@@ -119,15 +136,17 @@ class SingleClaimBlindAuditor:
                 instruction=M5_BLIND_AUDITOR_INSTRUCTION,
                 call_tag="m5_blind_claim_audit",
             )
-            verdicts.append(
-                ClaimAuditVerdict(
-                    claim_id=claim.claim_id,
-                    claim_text=claim.text,
-                    status=env.data.status,
-                    cited_metric_key=env.data.cited_metric_key,
-                    reason=env.data.reason,
-                )
+            return ClaimAuditVerdict(
+                claim_id=claim.claim_id,
+                claim_text=claim.text,
+                status=env.data.status,
+                cited_metric_key=env.data.cited_metric_key,
+                reason=env.data.reason,
             )
+
+        verdicts: List[ClaimAuditVerdict] = list(
+            await asyncio.gather(*(_audit_single(claim) for claim in claims))
+        ) if claims else []
 
         supported = sum(1 for v in verdicts if v.status == "SUPPORTED")
         unsupported = sum(1 for v in verdicts if v.status == "UNSUPPORTED")

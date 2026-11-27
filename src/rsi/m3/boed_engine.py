@@ -10,9 +10,10 @@ import numpy as np
 from scipy.special import logsumexp
 
 from rsi.anchor.math_engine import dce_choice_set_eig_bits
+from rsi.anchor.probe_response import joint_probe_distribution
 from rsi.kb.models import HypothesisSet
 from rsi.m1.schemas import ConvergenceTrack
-from rsi.m2.prior_sandbox import PriorSyntaxSandbox
+from rsi.m2.prior_sandbox import PriorSyntaxSandbox, read_preregistered_program
 from rsi.m3.schemas import EmpiricalDesignCandidate, ScoredDesignCandidate
 from rsi.types import CallerContext
 
@@ -56,10 +57,6 @@ def _default_beta_posterior_particles(k_dim: int, seed: int = 101) -> Tuple[np.n
     """Generate prior/current parameter posterior particles for Track B Laplace-Fisher EIG."""
     rng = np.random.default_rng(seed)
     loc = np.zeros(k_dim, dtype=float)
-    if k_dim >= 1:
-        loc[0] = -1.0  # typical negative cost slope
-    if k_dim >= 2:
-        loc[1:] = 0.7  # positive utility attributes
     samples = rng.normal(loc=loc, scale=0.45, size=(120, k_dim))
     cov = np.cov(samples, rowvar=False)
     if cov.ndim == 0:
@@ -89,6 +86,8 @@ class DualTrackBOEDEngine:
         k_len = len(cand.design_matrix[0])
         if any(len(row) != k_len for row in cand.design_matrix):
             return False, "design_matrix rows must have consistent column length K"
+        if not np.isfinite(cand.design_matrix).all():
+            return False, "设计矩阵必须全部为有限数值。"
         return True, "OK"
 
     def score_candidates(
@@ -113,15 +112,20 @@ class DualTrackBOEDEngine:
         }
 
         # Load verified model program sources from disk
-        model_sources: Dict[str, str] = {}
-        for h in hset.competing_hypotheses:
-            p = (self.project_dir / h.model_program_ref).resolve()
-            if p.exists():
-                model_sources[h.hid] = p.read_text(encoding="utf-8")
+        model_sources = {h.hid: read_preregistered_program(self.project_dir, h)
+                         for h in hset.competing_hypotheses}
 
         scored: List[ScoredDesignCandidate] = []
+        probe = hset.dedup_summary.get("probe") or {}
+        mode = probe.get("response_mode", "categorical")
+        columns = probe.get("columns", [])
         for cand in candidates:
             safe, reason = self._validate_safety(cand, allowed_channels, budget_remaining)
+            if (safe and mode == "conditional_binary" and cand.channel == "OFFLINE_DATA_QUERY" and
+                not ({"computational_experiment","python_experiment"} & cand.execution_spec.keys())):
+                safe, reason = False, "此预注册预测逐情境二元响应；选择长表评分要求互斥分类分布，两者不兼容。"
+            if safe and columns and len(cand.design_matrix[0]) != len(columns):
+                safe, reason = False, "设计矩阵的列数与 M2 预注册探针不符。"
             if not safe:
                 scored.append(
                     ScoredDesignCandidate(candidate=cand, safe=False, safety_reason=reason)
@@ -130,31 +134,31 @@ class DualTrackBOEDEngine:
 
             # Track A: Model Discrimination EIG via read-only forward simulation of each preregistered model
             per_probs: Dict[str, List[float]] = {}
-            for h in hset.competing_hypotheses:
-                code = model_sources.get(h.hid)
-                if code:
-                    res = self.sandbox.check_model(
-                        ctx, hid=h.hid, code=code, probe_design=cand.design_matrix, n_samples=200, seed=42
-                    )
-                    if res.passed:
-                        per_probs[h.hid] = res.probe_predictive_dist
-                elif h.probe_predictive_dist and len(h.probe_predictive_dist) == len(cand.design_matrix):
-                    per_probs[h.hid] = list(h.probe_predictive_dist)
+            for hid, code in model_sources.items():
+                res = self.sandbox.check_model(ctx, hid=hid, code=code, probe_design=cand.design_matrix,
+                                               response_mode=mode)
+                if not res.passed:
+                    scored.append(ScoredDesignCandidate(candidate=cand, safe=False,
+                                                        safety_reason=f"{hid}: {res.error}"))
+                    break
+                per_probs[hid] = res.probe_predictive_dist
+            if len(per_probs) != len(model_sources):
+                continue
 
-            eig_model = compute_discrete_model_eig_bits(weights, per_probs)
+            eig_model = compute_discrete_model_eig_bits(
+                weights, {hid:joint_probe_distribution(probs,mode) for hid,probs in per_probs.items()})
 
             # Track B: Parameter / Proportion Estimation EIG (Laplace-Fisher D-Optimal)
             X = np.asarray(cand.design_matrix, dtype=float)
-            if beta_samples is None or cov_post is None or beta_samples.shape[1] != X.shape[1]:
-                b_samp, c_post = _default_beta_posterior_particles(X.shape[1])
-            else:
-                b_samp, c_post = beta_samples, cov_post
-            eig_param_single = dce_choice_set_eig_bits(X, b_samp, c_post)
-            # Scale gently by log2(1 + sample_size / 50) to reflect effective information from batch sample size
-            eig_param = eig_param_single * math.log2(1.0 + cand.sample_size / 50.0)
-
-            if convergence_track == ConvergenceTrack.PROPORTION_ESTIMATION:
-                # Combined proportion-first EIG (retains model discrimination weight so H1 vs H2 also separates)
+            eig_param = 0.0
+            if (mode == "categorical" and convergence_track == ConvergenceTrack.PROPORTION_ESTIMATION
+                    and cand.channel == "OFFLINE_DATA_QUERY"
+                    and not ({"computational_experiment","python_experiment"} & cand.execution_spec.keys())):
+                if beta_samples is None or cov_post is None or beta_samples.shape[1] != X.shape[1]:
+                    b_samp, c_post = _default_beta_posterior_particles(X.shape[1])
+                else:
+                    b_samp, c_post = beta_samples, cov_post
+                eig_param = dce_choice_set_eig_bits(X, b_samp, c_post) * math.log2(1.0 + cand.sample_size / 50.0)
                 eig_total = 0.65 * eig_param + 0.35 * eig_model
             else:
                 eig_total = eig_model
