@@ -12,7 +12,15 @@ from typing import Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 import numpy as np
 from scipy.special import betaln, gammaln, logsumexp
 
-from rsi.types import CausalAtomicState, EvidenceGrade, PAGEndpoint, VerdictCode
+from rsi.types import (
+    CausalAtomicState,
+    EvidenceGrade,
+    EvidenceScope,
+    PAGEndpoint,
+    ReadingDepth,
+    SourceTier,
+    VerdictCode,
+)
 
 # ============================================================
 # 0. GRADE -> Power Prior & ESS Capping (Section 1.2)
@@ -552,3 +560,195 @@ def decide_five_state_verdict(
 
     # Priority 5: Inconclusive -> Continue to M3
     return VerdictCode.INCONCLUSIVE_CONTINUE
+
+
+# ============================================================
+# 5. V3 CS-Native Literature Evidence, Empirical Strength & PAG Math Judge
+# ============================================================
+SOURCE_TIER_WEIGHTS: Dict[SourceTier, float] = {
+    SourceTier.PEER_REVIEWED: 0.85,
+    SourceTier.PREPRINT: 0.65,
+    SourceTier.GREY_LITERATURE: 0.35,
+}
+
+READING_DEPTH_WEIGHTS: Dict[ReadingDepth, float] = {
+    ReadingDepth.FULL_TEXT: 1.00,
+    ReadingDepth.ABSTRACT_ONLY: 0.35,
+}
+
+
+def compute_cs_literature_evidence(
+    source_tier: SourceTier,
+    reading_depth: ReadingDepth,
+    pub_year: int,
+    current_year: int,
+    domain_match: float = 0.8,
+    tau0: float = 2.0,
+    lambda_time: float = 0.18,
+    ess_max_single: float = 1.5,
+) -> Tuple[float, float, float, float]:
+    """Compute (tier_weight, depth_weight, gamma_discount, ess_single) for CS literature.
+
+    Full-text distilled papers carry full reading weight (1.0); abstract-only items are
+    explicitly discounted (0.35) so shallow skimming can never masquerade as deep reading.
+    """
+    if not (0.0 < domain_match <= 1.0):
+        raise ValueError(f"domain_match must be in (0, 1], got {domain_match}")
+    tier_w = SOURCE_TIER_WEIGHTS[source_tier]
+    depth_w = READING_DEPTH_WEIGHTS[reading_depth]
+    delta_t = max(0, current_year - pub_year)
+    gamma = math.exp(-lambda_time * max(0.0, float(delta_t) - tau0)) * domain_match
+    ess = min(ess_max_single, tier_w * depth_w * gamma * 1.6)
+    return tier_w, depth_w, gamma, ess
+
+
+def compute_cs_empirical_evidence_strength(
+    effect_delta: float,
+    stability_score: float = 0.85,
+    n_replicates: int = 3,
+    supported: bool = True,
+    is_in_silico: bool = False,
+) -> Tuple[float, float, Tuple[float, float, float, float, float]]:
+    """Deterministically map CS experimental measurement into standardized (delta_r, delta_s, causal_r_delta).
+
+    Controlled empirical experiments naturally scale above the cold-start literature cap (2.0),
+    whereas in-silico/proxy simulations are bounded lower and kept strictly in the proxy ledger.
+    """
+    if not (0.0 <= stability_score <= 1.0):
+        raise ValueError(f"stability_score must be in [0, 1], got {stability_score}")
+    if n_replicates < 1:
+        raise ValueError(f"n_replicates must be >= 1, got {n_replicates}")
+
+    mag = min(2.0, abs(float(effect_delta)) * 4.0) if abs(effect_delta) > 0 else 0.5
+    rep_factor = math.log2(1.0 + float(n_replicates))
+    base_strength = max(0.25, mag * max(0.15, stability_score) * rep_factor)
+    if is_in_silico:
+        strength = min(4.0, base_strength * 0.65)
+    else:
+        strength = min(16.0, base_strength * 1.5)
+
+    if supported:
+        delta_r = round(strength, 6)
+        delta_s = round(strength * (1.0 - stability_score) * 0.25, 6)
+        r_vec = (round(strength, 6), 0.0, 0.0, round(delta_s * 0.5, 6), 0.0)
+    else:
+        delta_r = round(strength * (1.0 - stability_score) * 0.25, 6)
+        delta_s = round(strength, 6)
+        r_vec = (0.0, 0.0, round(delta_r * 0.5, 6), 0.0, round(strength, 6))
+    return delta_r, delta_s, r_vec
+
+
+def evaluate_pag_edge_math(
+    alpha_lit: float,
+    beta_lit: float,
+    emp_k: float,
+    emp_n: float,
+    sim_k: float = 0.0,
+    sim_n: float = 0.0,
+    w_vague: float = 0.30,
+    alpha_vague: float = 1.0,
+    beta_vague: float = 1.0,
+    causal_r_vec: Tuple[float, float, float, float, float] = (0.8, 0.0, 0.4, 0.4, 0.2),
+    current_endpoint: PAGEndpoint = PAGEndpoint.PARTIAL_UV,
+    force_m0_skeleton: bool = False,
+    u_min_m0: float = 0.50,
+    u_confirm_max: float = 0.25,
+    b_confirm_min: float = 0.70,
+    c_confirm_max: float = 0.20,
+    c_split_min: float = 0.35,
+    bf_conflict_tag_min: float = 20.0,
+) -> Dict[str, object]:
+    """Frozen deterministic math judge for T1 PAG edges (no LLM or manual override).
+
+    Authority order: EMPIRICAL (emp_n > 0) > IN_SILICO (sim_n > 0) > LITERATURE_ONLY.
+    In-silico/literature evidence can never promote a PAG endpoint to confirmed '->' or refuted 'x'.
+    """
+    if not force_m0_skeleton and emp_n > 0:
+        active_k, active_n = emp_k, emp_n
+        scope = EvidenceScope.EMPIRICAL
+    elif not force_m0_skeleton and sim_n > 0:
+        active_k, active_n = sim_k, sim_n
+        scope = EvidenceScope.IN_SILICO
+    else:
+        active_k, active_n = 0.0, 0.0
+        scope = EvidenceScope.LITERATURE_ONLY
+
+    rmap = RMAPBinaryEdgeState(
+        alpha_lit=alpha_lit,
+        beta_lit=beta_lit,
+        w_vague=w_vague,
+        alpha_vague=alpha_vague,
+        beta_vague=beta_vague,
+        emp_k=active_k,
+        emp_n=active_n,
+    )
+    post = rmap.compute_posterior()
+
+    if force_m0_skeleton or scope == EvidenceScope.LITERATURE_ONLY:
+        ess_cap = compute_m0_init_ess_cap(u_min=u_min_m0, W=2.0)
+        lit_r = max(0.0, alpha_lit - 1.0)
+        lit_s = max(0.0, beta_lit - 1.0)
+        total = lit_r + lit_s
+        if total > ess_cap and total > 0:
+            scale = ess_cap / total
+            lit_r *= scale
+            lit_s *= scale
+        op = SubjectiveOpinion.from_evidence(r=lit_r, s=lit_s, W=2.0, a=0.5)
+        opinion_b, opinion_d, opinion_u, conflict_score = (
+            op.belief,
+            op.disbelief,
+            op.uncertainty,
+            op.conflict,
+        )
+    else:
+        opinion_b = post["opinion_b"]
+        opinion_d = post["opinion_d"]
+        opinion_u = post["opinion_u"]
+        conflict_score = post["conflict_score"]
+
+    # Deterministic PAG endpoint verdict
+    if force_m0_skeleton or scope == EvidenceScope.LITERATURE_ONLY:
+        projected = (
+            current_endpoint
+            if current_endpoint in (PAGEndpoint.PARTIAL_UV, PAGEndpoint.PARTIAL_VU, PAGEndpoint.CIRCLE)
+            else PAGEndpoint.PARTIAL_UV
+        )
+    elif scope == EvidenceScope.IN_SILICO:
+        # Simulation can tighten orientation uncertainty up to PARTIAL_UV/PARTIAL_VU/CIRCLE, never confirmed '->'
+        multi = MultinomialCausalOpinion(evidence_r=causal_r_vec)
+        raw_proj = multi.project_to_pag_endpoint()
+        if raw_proj == PAGEndpoint.DIRECTED_UV:
+            projected = PAGEndpoint.PARTIAL_UV
+        elif raw_proj == PAGEndpoint.DIRECTED_VU:
+            projected = PAGEndpoint.PARTIAL_VU
+        elif raw_proj in (PAGEndpoint.NONE, PAGEndpoint.REFUTED):
+            projected = PAGEndpoint.CIRCLE
+        else:
+            projected = raw_proj
+    else:
+        # Real EMPIRICAL authority: frozen math decides confirmation, refutation, or confounding
+        multi = MultinomialCausalOpinion(evidence_r=causal_r_vec)
+        raw_proj = multi.project_to_pag_endpoint()
+        if opinion_u < u_confirm_max and opinion_d > b_confirm_min and conflict_score < c_confirm_max:
+            projected = PAGEndpoint.REFUTED
+        elif opinion_u < u_confirm_max and opinion_b > b_confirm_min and conflict_score < c_confirm_max:
+            projected = raw_proj if raw_proj in (PAGEndpoint.DIRECTED_UV, PAGEndpoint.DIRECTED_VU, PAGEndpoint.BIDIRECTED) else PAGEndpoint.DIRECTED_UV
+        else:
+            projected = raw_proj
+
+    recommend_regime_split = bool(conflict_score >= c_split_min)
+    conflicts_local_literature = bool(post["bf_conflict"] > bf_conflict_tag_min)
+
+    return {
+        "pag_endpoint": projected,
+        "evidence_scope": scope,
+        "opinion_b": round(float(opinion_b), 6),
+        "opinion_d": round(float(opinion_d), 6),
+        "opinion_u": round(float(opinion_u), 6),
+        "opinion_a": round(float(post["opinion_a"]), 6),
+        "conflict_score": round(float(conflict_score), 6),
+        "bf_conflict": round(float(post["bf_conflict"]), 6),
+        "w_lit_post": round(float(post["w_lit_post"]), 6),
+        "recommend_regime_split": recommend_regime_split,
+        "conflicts_local_literature": conflicts_local_literature,
+    }

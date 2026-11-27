@@ -123,6 +123,13 @@ class T3TagRequest(BaseModel):
     tag: str = BANNED_TAG
 
 
+class T0ReviseCharterRequest(FormalRequest):
+    revision_reason: str = Field(min_length=3, max_length=1000)
+    scope_overrides: Dict[str, Any] = Field(default_factory=dict)
+    add_axioms: List[Dict[str, Any]] = Field(default_factory=list)
+    add_glossary: List[Dict[str, Any]] = Field(default_factory=list)
+
+
 class M1FrameAPIRequest(FormalRequest):
     entry_reason: M1EntryReason = M1EntryReason.NORMAL_ADVANCE
     infeasible_channels: List[str] = Field(default_factory=list)
@@ -713,12 +720,14 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return {"ok": True, "entry": entry.model_dump(mode="json")}
 
     # ============================================================
-    # 3. Four-Tier KB Inspector, Bitemporal Replay & T3 HippoRAG-2 Recall
+    # 3. Four-Tier KB Inspector, Bi-Temporal Replay, Lineage & Context Projector
     # ============================================================
     @app.get("/api/projects/{project_id}/kb")
     async def inspect_project_kb(
         project_id: ProjectID,
         t1_up_to_seq: Optional[int] = Query(default=None),
+        valid_era: Optional[str] = Query(default=None),
+        regime_filter: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
         pdir = projects.resolve(project_id)
         if not pdir.exists():
@@ -727,7 +736,12 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         anchor_ctx = CallerContext(role=ModuleRole.ANCHOR)
 
         integrity = kb.ledger.verify_chain_integrity()
-        t1_state = kb.t1.replay(anchor_ctx, up_to_seq=t1_up_to_seq)
+        t1_state = kb.t1.replay(
+            anchor_ctx,
+            up_to_seq=t1_up_to_seq,
+            valid_era=valid_era,
+            regime_filter=regime_filter,
+        )
         all_events = kb.ledger.list_events()
         stream_counts: Dict[str, int] = {}
         for e in all_events:
@@ -745,22 +759,41 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             if e.stream == "T1_ACE"
         ]
         charter = kb.t0.get_charter(anchor_ctx)
+        charter_versions = kb.t0.list_charter_versions(anchor_ctx)
         scope = kb.t0.get_scope(anchor_ctx)
+        glossary = kb.t0.list_glossary(anchor_ctx)
+        eval_anchor = kb.t0.get_eval_anchor(anchor_ctx)
         snap_v0 = kb.ledger.get_snapshot("KB_v0")
+        all_snapshots = kb.ledger.list_snapshots()
+        t1_diff_from_v0 = (
+            kb.t1.diff(anchor_ctx, from_seq=snap_v0.head_event_seq, to_seq=t1_up_to_seq).model_dump(mode="json")
+            if snap_v0 is not None
+            else None
+        )
         audits = AuditStore(kb.db_path).list_audits() if (pdir / "kb.sqlite3").exists() else []
         return {
             "project_id": project_id,
             "ledger_integrity": integrity.model_dump(mode="json"),
             "ledger_stream_counts": stream_counts,
             "kb_v0_snapshot": snap_v0.model_dump(mode="json") if snap_v0 else None,
+            "snapshots": [s.model_dump(mode="json") for s in all_snapshots],
             "t1_timeline": t1_events,
             "t1_replayed_seq": t1_up_to_seq or t1_state.last_seq,
+            "t1_diff_from_v0": t1_diff_from_v0,
             "t0": {
                 "locked": kb.t0.is_locked(),
                 "scope": scope.model_dump(mode="json") if scope else None,
+                "glossary": [g.model_dump(mode="json") for g in glossary],
                 "axioms": [a.model_dump(mode="json") for a in kb.t0.list_axioms(anchor_ctx)],
                 "definitions": [d.model_dump(mode="json") for d in kb.t0.list_definitions(anchor_ctx)],
+                "eval_anchor": eval_anchor.model_dump(mode="json") if eval_anchor else None,
                 "charter": charter.model_dump(mode="json") if charter else None,
+                "charter_versions": [c.model_dump(mode="json") for c in charter_versions],
+                "compiled_prompt_block": (
+                    charter.compiled_prompt_block
+                    if charter and charter.compiled_prompt_block
+                    else kb.projector.view_v1_t0_charter(anchor_ctx)
+                ),
             },
             "t1": {
                 "active_nodes": [n.model_dump(mode="json") for n in t1_state.active_nodes()],
@@ -770,6 +803,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 "mermaid": t1_state.to_mermaid(),
             },
             "t2": {
+                "issues": [i.model_dump(mode="json") for i in kb.t2.list_issues(anchor_ctx)],
+                "hypotheses": [h.model_dump(mode="json") for h in kb.t2.list_hypothesis_cards(anchor_ctx)],
                 "conflicts": [c.model_dump(mode="json") for c in kb.t2.list_open_conflicts(anchor_ctx)],
                 "route_drafts": [r.model_dump(mode="json") for r in kb.t2.list_route_drafts(anchor_ctx)],
                 "hypothesis_sets": [h.model_dump(mode="json") for h in kb.t2.list_hypothesis_sets(anchor_ctx)],
@@ -782,6 +817,100 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "vault": [e.model_dump(mode="json") for e in kb.vault.list_entries(anchor_ctx)],
             "latest_audit": audits[-1].model_dump(mode="json") if audits else None,
         }
+
+    @app.get("/api/projects/{project_id}/kb/lineage/{entity_id}")
+    async def get_kb_lineage(project_id: ProjectID, entity_id: str) -> Dict[str, Any]:
+        """Bidirectional spatial provenance tracing across T3 <-> T1 <-> T2."""
+        pdir = projects.resolve(project_id)
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        kb = KnowledgeBase(project_id, pdir)
+        anchor_ctx = CallerContext(role=ModuleRole.ANCHOR)
+        try:
+            report = kb.trace_lineage(anchor_ctx, entity_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return report.model_dump(mode="json")
+
+    @app.get("/api/projects/{project_id}/kb/project")
+    async def preview_kb_context_projection(
+        project_id: ProjectID,
+        stage: Literal["M1_FRAME", "M2_PROPOSE", "M3_DESIGN", "M5_AUDIT", "M5_REFINE"] = Query(default="M1_FRAME"),
+        focus_node_ids: str = Query(default=""),
+        focus_edge_ids: str = Query(default=""),
+        sparse_query: str = Query(default=""),
+    ) -> Dict[str, Any]:
+        """Preview exact deterministic LLM Context Projection for any downstream stage."""
+        pdir = projects.resolve(project_id)
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        kb = KnowledgeBase(project_id, pdir)
+        anchor_ctx = CallerContext(role=ModuleRole.ANCHOR)
+        nids = [x.strip() for x in focus_node_ids.split(",") if x.strip()]
+        eids = [x.strip() for x in focus_edge_ids.split(",") if x.strip()]
+        projected = kb.projector.project_for_stage(
+            anchor_ctx,
+            stage,
+            focus_node_ids=nids,
+            focus_edge_ids=eids,
+            sparse_query=sparse_query,
+        )
+        return projected.model_dump(mode="json")
+
+    @app.get("/api/projects/{project_id}/kb/diff")
+    async def diff_project_kb(
+        project_id: ProjectID,
+        from_seq: int = Query(default=0, ge=0),
+        to_seq: Optional[int] = Query(default=None),
+        from_snapshot: Optional[str] = Query(default=None),
+        to_snapshot: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        """Compute structured temporal diff across T1 sequence points or 4-tier epoch snapshots."""
+        pdir = projects.resolve(project_id)
+        if not pdir.exists():
+            raise HTTPException(status_code=404, detail=f"项目 {project_id} 不存在")
+        kb = KnowledgeBase(project_id, pdir)
+        anchor_ctx = CallerContext(role=ModuleRole.ANCHOR)
+        if from_snapshot:
+            try:
+                return kb.diff_epochs(anchor_ctx, from_snapshot, to_snapshot)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return kb.t1.diff(anchor_ctx, from_seq=from_seq, to_seq=to_seq).model_dump(mode="json")
+
+    @app.post("/api/projects/{project_id}/t0/revise-charter")
+    async def revise_t0_charter(project_id: ProjectID, req: T0ReviseCharterRequest) -> Dict[str, Any]:
+        """Issue human-signed Charter v(k+1) with an updated epoch snapshot."""
+        pdir = _formal_project(project_id)
+        kb = KnowledgeBase(project_id, pdir)
+        anchor_ctx = CallerContext(role=ModuleRole.ANCHOR, hag_approval_token=f"hag_rev_{uuid4().hex[:10]}")
+        current = kb.t0.get_charter(anchor_ctx)
+        if current is None:
+            raise HTTPException(409, "尚未锁定初始章程，请先在 M0 校准门控中完成批准。")
+        from rsi.kb.models import CanonicalTerm, HardCoreAxiom, ResearchScope
+
+        next_scope = (
+            ResearchScope.model_validate({**current.scope.model_dump(), **req.scope_overrides})
+            if req.scope_overrides
+            else current.scope
+        )
+        next_axioms = [*current.axioms, *(HardCoreAxiom.model_validate(a) for a in req.add_axioms)]
+        next_glossary = [*current.glossary, *(CanonicalTerm.model_validate(g) for g in req.add_glossary)]
+        with _project_writer(project_id):
+            snap = kb.freeze_epoch_snapshot(
+                anchor_ctx,
+                label=f"KB_charter_v{current.version + 1}",
+                metadata={"revision_reason": req.revision_reason},
+            )
+            revised = kb.t0.revise_charter(
+                ctx=anchor_ctx,
+                revision_reason=req.revision_reason,
+                kb_snapshot_hash=snap.content_hash,
+                scope=next_scope,
+                axioms=next_axioms,
+                glossary=next_glossary,
+            )
+        return {"ok": True, "charter": revised.model_dump(mode="json"), "snapshot": snap.model_dump(mode="json")}
 
     @app.post("/api/projects/{project_id}/t3/recall")
     async def recall_t3_sparse(project_id: ProjectID, req: T3RecallRequest) -> Dict[str, Any]:

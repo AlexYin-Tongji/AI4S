@@ -1,4 +1,4 @@
-"""Shared enums, value types, and caller context across all RSI modules."""
+"""Shared enums, value types, and caller context across all RSI modules (V3 CS-first KB)."""
 
 from __future__ import annotations
 
@@ -47,7 +47,9 @@ class ActionKind(str, Enum):
     WRITE_ACE_ATOMIC = "WRITE_ACE_ATOMIC"
     WRITE_QUARANTINED = "WRITE_QUARANTINED"
     LOCK = "LOCK"
+    REVISE_CHARTER = "REVISE_CHARTER"
     EXECUTE_SEARCH = "EXECUTE_SEARCH"
+    EXECUTE_ANOMALY_SEARCH = "EXECUTE_ANOMALY_SEARCH"
     EXECUTE_SANDBOX = "EXECUTE_SANDBOX"
     WRITE_EVOLVE = "WRITE_EVOLVE"
     MOUNT_PRIVATE_DATA = "MOUNT_PRIVATE_DATA"
@@ -60,10 +62,88 @@ class HardCoreStatus(str, Enum):
 
 
 class VariableRole(str, Enum):
+    """V3 CS-native node roles (DESIGN / MECHANISM / REGIME / METRIC) + legacy aliases."""
+
+    DESIGN = "design"
+    MECHANISM = "mechanism"
+    REGIME = "regime"
+    METRIC = "metric"
+    # Legacy aliases preserved for backward compatibility with older snapshots/tests
     CONTROLLABLE = "controllable"
     OBSERVABLE = "observable"
     LATENT_MODERATOR = "latent_moderator"
     OUTCOME = "outcome"
+
+    def is_outcome_like(self) -> bool:
+        return self in (VariableRole.METRIC, VariableRole.OUTCOME)
+
+    def is_regime_like(self) -> bool:
+        return self in (VariableRole.REGIME, VariableRole.LATENT_MODERATOR)
+
+    def is_design_like(self) -> bool:
+        return self in (VariableRole.DESIGN, VariableRole.CONTROLLABLE)
+
+
+class RelationKind(str, Enum):
+    CAUSAL_EFFECT = "CAUSAL_EFFECT"
+    TRADE_OFF = "TRADE_OFF"
+    MODERATES = "MODERATES"
+
+
+class EffectSign(str, Enum):
+    POSITIVE = "+"
+    NEGATIVE = "-"
+    NONLINEAR = "~"
+    UNKNOWN = "?"
+
+
+class ReadingDepth(str, Enum):
+    FULL_TEXT = "FULL_TEXT"
+    ABSTRACT_ONLY = "ABSTRACT_ONLY"
+
+
+class SourceTier(str, Enum):
+    PEER_REVIEWED = "PEER_REVIEWED"
+    PREPRINT = "PREPRINT"
+    GREY_LITERATURE = "GREY_LITERATURE"
+
+
+class ClaimType(str, Enum):
+    CAUSAL_MECHANISM = "CAUSAL_MECHANISM"
+    ABLATION_GAIN = "ABLATION_GAIN"
+    TRADE_OFF = "TRADE_OFF"
+    THEORY_BOUND = "THEORY_BOUND"
+    FAILURE_MODE = "FAILURE_MODE"
+
+
+class PremiseType(str, Enum):
+    THEORY_BOUND = "THEORY_BOUND"
+    SYSTEM_CONSTRAINT = "SYSTEM_CONSTRAINT"
+    DOMAIN_CONSENSUS = "DOMAIN_CONSENSUS"
+    EVAL_RULE = "EVAL_RULE"
+
+
+class IssueKind(str, Enum):
+    CONFLICT = "CONFLICT"
+    BLIND_SPOT = "BLIND_SPOT"
+    ANOMALY = "ANOMALY"
+
+
+class IssueStatus(str, Enum):
+    OPEN = "OPEN"
+    INVESTIGATING = "INVESTIGATING"
+    RESOLVED = "RESOLVED"
+    PARKED = "PARKED"
+
+
+class HypothesisStatus(str, Enum):
+    DRAFT = "DRAFT"
+    PREREGISTERED = "PREREGISTERED"
+    TESTING = "TESTING"
+    SUPPORTED = "SUPPORTED"
+    REFUTED = "REFUTED"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    SUPERSEDED = "SUPERSEDED"
 
 
 class CausalAtomicState(str, Enum):
@@ -80,6 +160,7 @@ class PAGEndpoint(str, Enum):
     """Projected Partial Ancestral Graph edge representation."""
 
     NONE = "none"
+    REFUTED = "x"
     DIRECTED_UV = "->"
     DIRECTED_VU = "<-"
     BIDIRECTED = "<->"
@@ -105,6 +186,7 @@ class EvidenceScope(str, Enum):
 
 class VerificationStatus(str, Enum):
     VERIFIED = "VERIFIED"
+    GREY_VERIFIED = "GREY_VERIFIED"
     FORMAT_VALID_UNCHECKED = "FORMAT_VALID_UNCHECKED"
     FAILED = "FAILED"
 

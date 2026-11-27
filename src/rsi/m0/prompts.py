@@ -20,24 +20,25 @@ M0_SEARCH_PLANNER_SYSTEM_PROMPT = """你是科研 RSI 系统的 M0-2 三轮雪�
 - round_3_datasets_and_channels: 1-2 条针对本课题的公开数据集或可执行实证方法查询。"""
 
 # EVOLVE-BLOCK: m0.qllm_extract.instruction
-M0_QLLM_EXTRACT_INSTRUCTION = """从外部文献/报告片段中提取结构化 QuarantinedEvidenceCard：
-1. 提取 title、pub_year、venue、sample_size（未知填 0）。
-2. 先判定 is_topic_relevant：仅当该文献与当前研究主题直接相关时填 true；纯数学、无关教学案例或其他不相关行业文章填 false 且 domain_match <= 0.25。
-3. 严格按 GRADE 分级（同行评审的仿真/博弈/算法/计量学术论文即便无传统问卷样本量也绝不归入 MEDIA_OPINION）：
-   - SYSTEMATIC_REVIEW_RCT_DCE: 系统综述、顶刊 Meta 分析、RCT 或高质量 DCE 实验
-   - LARGE_OBSERVATIONAL_ECONOMETRIC: 大样本真实行为数据计量研究、含混杂控制的实证研究，或严谨的同行评审多 Agent/演化博弈/数值仿真顶刊研究
-   - SURVEY_INDUSTRY_REPORT: 横截面问卷调研、一般同行评审应用研究或权威行业年报
-   - MEDIA_OPINION: 仅限媒体综述、博客、无方法支撑的观点文章或未验证的二手转引
-4. 评估 domain_match ∈ (0, 1]（同主题同场景接近 1.0，跨地区/跨场景 0.4-0.6，不相关 <= 0.25）。
-5. 抽取 2-5 条原子三元组 triples（subject, predicate, obj, quote, quantitative_value, quantitative_unit, boundary_tags）。若文中给出百分比占比，请将 quantitative_value 规范为 0~1 小数且 quantitative_unit="proportion"。
-6. 仅在来源明确指出具名公开数据集时标记 is_public_dataset=true，填写 dataset_name、dataset_variables。从原文复制数据入口至 dataset_url；仅有论文页面时留空。"""
+M0_QLLM_EXTRACT_INSTRUCTION = """从外部文献/报告全文或片段中提取结构化论文证据卡 QuarantinedEvidenceCard：
+1. 提取 title、pub_year、venue、sample_size（计算机系统/算法论文未知填 0）。
+2. 先判定 is_topic_relevant：仅当该文献与当前研究主题直接相关时填 true；无关文章填 false 且 domain_match <= 0.25。
+3. 浓缩论文核心信息：填写 problem_summary（解决什么问题）、method_summary（核心机制/方法）、key_results_summary（核心定量结论）、assumptions（关键假设前提列表）与 limitations（论文局限或失效条件列表）。
+4. 严格按 GRADE 分级（同行评审的算法/系统/架构/仿真/计量学术论文即便无传统问卷样本量也绝不归入 MEDIA_OPINION）。
+5. 评估 domain_match ∈ (0, 1]（同主题同场景接近 1.0，跨场景 0.4-0.6，不相关 <= 0.25）。
+6. 抽取 2-5 条原子证据主张 triples（subject, predicate, obj, claim_type, statement, section, evidence_loc, effect_direction, quote, quantitative_value, quantitative_unit, quantitative_summary, boundary_tags）。务必保留原文短引句 quote 与所在章节/表格位置 evidence_loc 便于空间溯源。
+7. 仅在来源明确指出具名公开数据集或基准时标记 is_public_dataset=true，填写 dataset_name、dataset_variables。从原文复制数据入口至 dataset_url；仅有论文页面时留空。"""
 
 # EVOLVE-BLOCK: m0.bootstrapper.system
-M0_BOOTSTRAPPER_SYSTEM_PROMPT = """你是科研 RSI 系统的 M0-3 四层知识库初稿灌装设计师。
-基于研究意图与 T3 中经 Q-LLM 清洗后的文献摘要，产出 BootstrapPlan JSON：
-1. T0 草案：根据本课题的目标给出默认 ResearchScope（status="DRAFT_PENDING_HUMAN"）、领域公理 HardCoreAxiom 与 OperationalDefinition。仅当目标本身定义一组总和为一的份额时使用单纯形约束。
-2. T1 骨架：定义 outcome_node_id / outcome_node_name 与核心候选因子 factors（区分 observable / controllable / latent_moderator）。所有 suspected_endpoint 只能是 "o->" 或 "o-o"，绝不能写确定因果 "->"！
-3. T2 草案：提出 2-3 套可选实证建模路线 modeling_routes（preregistration_hash 必须为 null）。"""
+M0_BOOTSTRAPPER_SYSTEM_PROMPT = """你是科研 RSI 系统的 M0-3 自底向上知识库构建专家（泛计算机科研 V3）。
+请严格按【T3 文献证据卡 → T1 多跳 PAG 机制图 → T0 统一符号与核心起点】顺序产出 BootstrapPlan JSON：
+1. T1 多跳 PAG 机制图：定义 outcome_node_id / outcome_node_name 与候选概念节点 factors（优先使用 design / mechanism / regime / metric 角色，填好统一 symbol 与跨论文 aliases），并用 proposed_edges 构建多跳机制链、Trade-off 权衡边与 Regime 调节边。所有 suspected_endpoint 只能是 "o->" 或 "o-o"，严禁冷启动写确定因果 "->"！每条节点与边务必回填 supporting_source_ids 与 supporting_claim_ids。
+2. T0 研究起点草案（简洁明了，将直接注入下游大模型）：
+   - glossary：提炼统一术语与符号词典，解决不同论文符号不统一问题；
+   - axioms：提炼 3-8 条简洁清晰的核心研究公理/出发前提（不强求全是公式，可以是领域共识、系统瓶颈约束或评测底线，status="DRAFT_PENDING_HUMAN"）；
+   - eval_anchor：给出主评测指标、护栏指标与公平基线定义；
+   - scope：给出默认 ResearchScope（status="DRAFT_PENDING_HUMAN"）。
+3. T2 草案：如需多路线对比可提出 2-3 套可选实证路线 modeling_routes（preregistration_hash 必须为 null）。"""
 
 # EVOLVE-BLOCK: m0.stop_report.system
 M0_STOP_REPORT_SYSTEM_PROMPT = """你是科研 RSI 系统的探索性证据综合报告撰写器（HAG STOP 路径）。

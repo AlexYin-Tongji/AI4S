@@ -1,9 +1,4 @@
-"""T3 External Literature & Public Dataset Cold Pool with HippoRAG 2-style PPR Sparse Recall.
-
-Inspired by HippoRAG 2 (Passage + Phrase nodes, Relation/Context/Synonym edges,
-Personalized PageRank with damping alpha=0.5) combined with BM25 lexical matching
-and strict GRADE / Power Prior ESS capping.
-"""
+"""T3 External Literature (PaperCards + AtomicClaims) & Public Dataset Cold Pool with Cached HippoRAG-2 PPR."""
 
 from __future__ import annotations
 
@@ -19,23 +14,42 @@ import networkx as nx
 from rank_bm25 import BM25Okapi
 
 from rsi.anchor.camel_guard import CaMeLGuard
-from rsi.anchor.ledger import ImmutableEventLedger
-from rsi.anchor.math_engine import cap_total_literature_ess, compute_grade_power_prior_ess
+from rsi.anchor.ledger import ImmutableEventLedger, canonical_hash
+from rsi.anchor.math_engine import (
+    cap_total_literature_ess,
+    compute_cs_literature_evidence,
+    compute_grade_power_prior_ess,
+)
 from rsi.kb.models import EvidenceClaimTriple, LiteratureSource, PublicDatasetMeta, T3RecallResult
-from rsi.types import ActionKind, CallerContext, ResourceKind
+from rsi.types import ActionKind, CallerContext, ReadingDepth, ResourceKind, SourceTier
 
 BANNED_TAG = "BANNED_BY_HUMAN"
 CONFLICT_DOMAIN_TAG = "CONFLICTS_WITH_LOCAL_DOMAIN"
 MAX_SPARSE_TOP_K = 10
+
+# Common CS bilingual concept equivalents for cross-lingual HippoRAG-2 synonym bridging
+_CS_BILINGUAL_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+    "kv cache": ("kv缓存", "键值缓存", "key-value cache", "kv-cache"),
+    "quantization": ("量化", "低比特", "int4", "int8", "fp8"),
+    "throughput": ("吞吐量", "吞吐", "tokens/s", "tps"),
+    "latency": ("延迟", "时延", "ttft", "tpot"),
+    "memory bandwidth": ("显存带宽", "内存带宽", "访存瓶颈", "memory wall"),
+    "attention": ("注意力", "自注意力", "self-attention", "flashattention"),
+    "speculative decoding": ("投机解码", "推测解码", "draft model"),
+    "mixture of experts": ("混合专家", "moe", "路由"),
+    "long context": ("长上下文", "长序列", "context length"),
+    "hallucination": ("幻觉", "事实性", "faithfulness"),
+    "scaling law": ("缩放定律", "尺度律", "规模定律"),
+    "gradient": ("梯度", "梯度方差", "convergence"),
+    "scheduling": ("调度", "批处理", "continuous batching"),
+}
 
 
 def _tokenize_bilingual(text: str) -> List[str]:
     """Tokenize mixed English + Chinese text into words and CJK bigrams/unigrams."""
     text = text.lower().strip()
     tokens: List[str] = []
-    # Latin/alphanumeric words
     tokens.extend(re.findall(r"[a-z0-9_]{2,}", text))
-    # CJK characters + overlapping bigrams for robust Chinese phrase matching
     for chunk in re.findall(r"[\u4e00-\u9fff]+", text):
         if len(chunk) == 1:
             tokens.append(chunk)
@@ -45,6 +59,16 @@ def _tokenize_bilingual(text: str) -> List[str]:
                 if i + 1 < len(chunk):
                     tokens.append(chunk[i : i + 2])
     return tokens
+
+
+def _expand_bilingual_query(text: str) -> str:
+    low = text.lower()
+    extras: List[str] = []
+    for canonical, aliases in _CS_BILINGUAL_SYNONYMS.items():
+        if canonical in low or any(a in low for a in aliases):
+            extras.append(canonical)
+            extras.extend(aliases)
+    return f"{text} {' '.join(extras)}" if extras else text
 
 
 def _char_ngram_vec(text: str) -> Counter[str]:
@@ -81,8 +105,16 @@ def _norm_phrase(phrase: str) -> str:
     return re.sub(r"\s+", " ", phrase.strip().lower())
 
 
+def _bilingual_concept_group(phrase: str) -> Optional[str]:
+    low = phrase.lower()
+    for canonical, aliases in _CS_BILINGUAL_SYNONYMS.items():
+        if canonical in low or any(a in low for a in aliases):
+            return canonical
+    return None
+
+
 class T3ColdPool:
-    """Quarantined external literature & public dataset store with HippoRAG 2 PPR sparse recall."""
+    """Quarantined external literature (PaperCards + AtomicClaims) & public dataset store."""
 
     def __init__(
         self,
@@ -98,6 +130,8 @@ class T3ColdPool:
         self.ess_max_total = ess_max_total
         self.synonym_threshold = synonym_threshold
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._graph_cache_key: Optional[str] = None
+        self._graph_cache: Optional[Tuple[nx.Graph, Dict[str, Counter[str]], Dict[str, str]]] = None
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -121,31 +155,51 @@ class T3ColdPool:
                 """
             )
 
+    def _invalidate_cache(self) -> None:
+        self._graph_cache_key = None
+        self._graph_cache = None
+
     def ingest_source(
         self,
         ctx: CallerContext,
         source: LiteratureSource,
         current_year: Optional[int] = None,
     ) -> LiteratureSource:
-        """Ingest a Q-LLM-quarantined literature record with deterministic GRADE -> ESS calculation."""
+        """Ingest a Q-LLM-quarantined PaperCard with deterministic GRADE + ReadingDepth ESS calculation."""
         CaMeLGuard.assert_allowed(ctx, ResourceKind.T3_COLD_POOL, ActionKind.WRITE_QUARANTINED)
         CaMeLGuard.assert_quarantined_provenance(source.quarantine_verified)
 
         now_year = current_year or datetime.now(timezone.utc).year
-        g_w, gamma, ess = compute_grade_power_prior_ess(
-            grade=source.grade,
-            pub_year=source.pub_year,
-            current_year=now_year,
-            sample_size=source.sample_size,
-            domain_match=source.domain_match,
-            ess_max_single=self.ess_max_single,
-        )
+        # Compute deterministic evidence weight; FULL_TEXT CS papers use CS reading-depth weighting,
+        # while legacy GRADE-based records continue to compute GRADE Power Prior ESS cleanly.
+        if source.reading_depth == ReadingDepth.FULL_TEXT or source.source_tier == SourceTier.GREY_LITERATURE:
+            tier_w, depth_w, gamma, ess = compute_cs_literature_evidence(
+                source_tier=source.source_tier,
+                reading_depth=source.reading_depth,
+                pub_year=source.pub_year,
+                current_year=now_year,
+                domain_match=source.domain_match,
+                ess_max_single=self.ess_max_single,
+            )
+            g_w = tier_w
+        else:
+            g_w, gamma, ess = compute_grade_power_prior_ess(
+                grade=source.grade,
+                pub_year=source.pub_year,
+                current_year=now_year,
+                sample_size=source.sample_size,
+                domain_match=source.domain_match,
+                ess_max_single=self.ess_max_single,
+            )
+            depth_w = 0.35 if source.reading_depth == ReadingDepth.ABSTRACT_ONLY else 1.0
+
         normalized_triples = [
             t.model_copy(update={"source_id": source.source_id}) for t in source.triples
         ]
         enriched = source.model_copy(
             update={
                 "g_weight": round(g_w, 6),
+                "depth_weight": round(depth_w, 6),
                 "gamma_discount": round(gamma, 6),
                 "ess_single": round(ess, 6),
                 "triples": normalized_triples,
@@ -156,6 +210,7 @@ class T3ColdPool:
                 "INSERT OR REPLACE INTO t3_sources (source_id, payload_json) VALUES (?, ?)",
                 (enriched.source_id, enriched.model_dump_json()),
             )
+        self._invalidate_cache()
         self.ledger.append(
             "T3",
             ctx.role.value,
@@ -164,8 +219,12 @@ class T3ColdPool:
                 "source_id": enriched.source_id,
                 "title": enriched.title,
                 "grade": enriched.grade.value,
+                "source_tier": enriched.source_tier.value,
+                "reading_depth": enriched.reading_depth.value,
                 "ess_single": enriched.ess_single,
                 "verification_status": enriched.verification_status.value,
+                "claim_count": len(enriched.triples),
+                "content_hash": canonical_hash(enriched.model_dump(mode="json")),
             },
         )
         return enriched
@@ -201,10 +260,19 @@ class T3ColdPool:
                 "UPDATE t3_sources SET payload_json = ? WHERE source_id = ?",
                 (updated.model_dump_json(), source_id),
             )
+        self._invalidate_cache()
         self.ledger.append(
             "T3", ctx.role.value, "TAG_SOURCE", {"source_id": source_id, "tag": tag}
         )
         return updated
+
+    def get_source(self, ctx: CallerContext, source_id: str) -> Optional[LiteratureSource]:
+        CaMeLGuard.assert_allowed(ctx, ResourceKind.T3_COLD_POOL, ActionKind.READ)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM t3_sources WHERE source_id = ?", (source_id,)
+            ).fetchone()
+        return LiteratureSource.model_validate_json(row["payload_json"]) if row else None
 
     def list_sources(
         self,
@@ -231,14 +299,19 @@ class T3ColdPool:
         ess_vals = [sources[sid].ess_single for sid in source_ids if sid in sources]
         return cap_total_literature_ess(ess_vals, ess_max_total=self.ess_max_total)
 
-    def _build_hipporag2_graph(
+    def _get_or_build_hipporag2_graph(
         self,
         sources: List[LiteratureSource],
     ) -> Tuple[nx.Graph, Dict[str, Counter[str]], Dict[str, str]]:
-        """Build HippoRAG 2 unified graph: passage nodes + phrase nodes + relation/context/synonym edges."""
+        """Cached HippoRAG-2 unified graph with bilingual concept-group & lexical synonym edges."""
+        cache_key = canonical_hash([(s.source_id, len(s.triples), s.tags) for s in sources])
+        if self._graph_cache_key == cache_key and self._graph_cache is not None:
+            return self._graph_cache
+
         G = nx.Graph()
         phrase_vecs: Dict[str, Counter[str]] = {}
         phrase_display: Dict[str, str] = {}
+        phrase_groups: Dict[str, Optional[str]] = {}
 
         for src in sources:
             p_node = f"passage::{src.source_id}"
@@ -255,34 +328,38 @@ class T3ColdPool:
                         G.add_node(pn, kind="phrase", label=raw_label)
                         phrase_vecs[pn] = _char_ngram_vec(raw_label)
                         phrase_display[pn] = raw_label
+                        phrase_groups[pn] = _bilingual_concept_group(raw_label)
 
-                # Relation edge between phrase nodes
                 rel_w = max(0.2, src.ess_single)
                 if G.has_edge(s_node, o_node):
                     G[s_node][o_node]["weight"] += rel_w
                 else:
                     G.add_edge(s_node, o_node, kind="relation", weight=rel_w)
 
-                # Context edges linking passage node directly to phrase nodes (HippoRAG 2 core)
                 for pn in (s_node, o_node):
                     if G.has_edge(p_node, pn):
                         G[p_node][pn]["weight"] += 1.0
                     else:
                         G.add_edge(p_node, pn, kind="context", weight=1.0)
 
-        # Synonym edges connecting semantically/lexically close phrase nodes
         phrase_nodes = list(phrase_vecs.keys())
         for i in range(len(phrase_nodes)):
             u = phrase_nodes[i]
             vu = phrase_vecs[u]
+            gu = phrase_groups[u]
             for j in range(i + 1, len(phrase_nodes)):
                 v = phrase_nodes[j]
                 if G.has_edge(u, v):
+                    continue
+                if gu is not None and gu == phrase_groups[v]:
+                    G.add_edge(u, v, kind="synonym_bilingual", weight=0.85)
                     continue
                 sim = _cosine_counter(vu, phrase_vecs[v])
                 if sim >= self.synonym_threshold:
                     G.add_edge(u, v, kind="synonym", weight=sim)
 
+        self._graph_cache_key = cache_key
+        self._graph_cache = (G, phrase_vecs, phrase_display)
         return G, phrase_vecs, phrase_display
 
     def sparse_recall(
@@ -291,7 +368,7 @@ class T3ColdPool:
         query: str,
         top_k: int = 5,
     ) -> List[T3RecallResult]:
-        """Sparse Top-k on-demand recall via HippoRAG 2 PPR + BM25 (hard capped to prevent context pollution)."""
+        """Sparse Top-k on-demand recall via cached HippoRAG-2 PPR + bilingual-expanded BM25."""
         try:
             CaMeLGuard.assert_allowed(ctx, ResourceKind.T3_COLD_POOL, ActionKind.READ_RESTRICTED)
         except Exception:
@@ -308,14 +385,17 @@ class T3ColdPool:
         if not sources:
             return []
 
-        # 1. BM25 + char n-gram passage scoring
-        q_tokens = _tokenize_bilingual(query)
-        q_vec = _char_ngram_vec(query)
+        expanded_query = _expand_bilingual_query(query)
+        q_tokens = _tokenize_bilingual(expanded_query)
+        q_vec = _char_ngram_vec(expanded_query)
         corpus_tokens: List[List[str]] = []
         passage_texts: List[str] = []
         for s in sources:
-            triple_txt = " ".join(f"{t.subject} {t.predicate} {t.obj} {t.quote}" for t in s.triples)
-            full_txt = f"{s.title} {s.abstract_summary} {triple_txt}"
+            triple_txt = " ".join(
+                f"{t.subject} {t.predicate} {t.obj} {t.statement} {t.quote} {t.quantitative_summary}"
+                for t in s.triples
+            )
+            full_txt = f"{s.title} {s.abstract_summary} {s.method_summary} {s.key_results_summary} {triple_txt}"
             passage_texts.append(full_txt)
             corpus_tokens.append(_tokenize_bilingual(full_txt) or ["_empty_"])
 
@@ -323,8 +403,7 @@ class T3ColdPool:
         bm25_raw = bm25.get_scores(q_tokens) if q_tokens else [0.0] * len(sources)
         max_bm25 = max(float(max(bm25_raw)), 1e-9)
 
-        # 2. HippoRAG 2 unified graph + Personalized PageRank (alpha=0.5)
-        G, phrase_vecs, _ = self._build_hipporag2_graph(sources)
+        G, phrase_vecs, _ = self._get_or_build_hipporag2_graph(sources)
         personalization: Dict[str, float] = {}
         passage_lex_scores: Dict[str, float] = {}
 
@@ -335,11 +414,11 @@ class T3ColdPool:
             lex = 0.65 * bm_norm + 0.35 * char_sim
             passage_lex_scores[s.source_id] = lex
             if lex > 0.02:
-                personalization[p_node] = lex * 0.5  # passage seed weight (HippoRAG 2 damping)
+                personalization[p_node] = lex * 0.5
 
         for pn, pvec in phrase_vecs.items():
             sim = _cosine_counter(q_vec, pvec)
-            if sim >= 0.25:
+            if sim >= 0.22:
                 personalization[pn] = sim
 
         ppr_scores: Dict[str, float] = {}
@@ -358,13 +437,16 @@ class T3ColdPool:
         for s in sources:
             ppr_norm = ppr_scores.get(f"passage::{s.source_id}", 0.0) / max_ppr
             lex = passage_lex_scores[s.source_id]
-            grade_bonus = 0.15 * s.g_weight
-            final_score = 0.50 * ppr_norm + 0.35 * lex + grade_bonus
+            depth_bonus = 0.08 if s.reading_depth == ReadingDepth.FULL_TEXT else 0.0
+            grade_bonus = 0.12 * s.g_weight + depth_bonus
+            final_score = 0.48 * ppr_norm + 0.32 * lex + grade_bonus
 
-            # Select best-matching triples within this source
             scored_triples: List[Tuple[float, EvidenceClaimTriple]] = []
             for t in s.triples:
-                t_sim = _cosine_counter(q_vec, _char_ngram_vec(f"{t.subject} {t.predicate} {t.obj} {t.quote}"))
+                t_sim = _cosine_counter(
+                    q_vec,
+                    _char_ngram_vec(f"{t.subject} {t.predicate} {t.obj} {t.statement} {t.quote}"),
+                )
                 scored_triples.append((t_sim, t))
             scored_triples.sort(key=lambda pair: pair[0], reverse=True)
             top_triples = [t for _, t in scored_triples[:3]]

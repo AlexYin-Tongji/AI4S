@@ -16,6 +16,7 @@ from rsi.kb.models import EvidenceClaimTriple, LiteratureSource, PublicDatasetMe
 from rsi.limits import MIN_AGENT_ROUNDS
 from rsi.llm.gateway import LLMGateway
 from rsi.llm.providers import ModelRequestError
+from rsi.m0.literature_tool import AutonomousLiteratureTool, FullTextPaperFetcher, _classify_source_tier
 from rsi.m0.prompts import M0_QLLM_EXTRACT_INSTRUCTION, M0_SEARCH_PLANNER_SYSTEM_PROMPT
 from rsi.m0.schemas import (
     IntentDecomposition,
@@ -28,6 +29,7 @@ from rsi.types import (
     ActionKind,
     CallerContext,
     EvidenceGrade,
+    ReadingDepth,
     ResourceKind,
     VerificationStatus,
 )
@@ -55,6 +57,14 @@ class SnowballRetriever:
         self.citation_verifier = citation_verifier
         self.evolve_registry = evolve_registry
         self.max_hits_per_query = max_hits_per_query
+        self.fetcher = FullTextPaperFetcher(enabled=citation_verifier.online)
+        self.literature_tool = AutonomousLiteratureTool(
+            llm=llm,
+            search_router=search_router,
+            citation_verifier=citation_verifier,
+            fetcher=self.fetcher,
+            max_hits_per_query=max_hits_per_query,
+        )
 
     async def plan_queries(
         self,
@@ -99,8 +109,11 @@ class SnowballRetriever:
             title=hit.title, pub_year=hit.pub_year, doi=hit.doi, arxiv_id=hit.arxiv_id,
             url=hit.url, current_year=current_year, authors=hit.authors, retrieved_from=hit.provider,
         )
-        if self.citation_verifier.online and verify.status != VerificationStatus.VERIFIED:
+        admitted_online = verify.status in (VerificationStatus.VERIFIED, VerificationStatus.GREY_VERIFIED)
+        if self.citation_verifier.online and not admitted_online:
             raise CitationAdmissionError(verify.reason)
+        body_text, reading_depth = await self.fetcher.fetch(hit)
+        source_tier = _classify_source_tier(hit, verify.status)
         raw_payload = (
             f"Title: {hit.title}\n"
             f"Authors: {', '.join(hit.authors)}\n"
@@ -109,7 +122,8 @@ class SnowballRetriever:
             f"DOI: {hit.doi or ''}\n"
             f"arXiv: {hit.arxiv_id or ''}\n"
             f"URL: {hit.url or ''}\n"
-            f"Content:\n{hit.raw_text}"
+            f"ReadingDepth: {reading_depth.value}\n"
+            f"Content:\n{body_text}"
         )
         env = await self.llm.quarantined.extract_structured(
             raw_text=raw_payload,
@@ -126,11 +140,17 @@ class SnowballRetriever:
             )
             return None, None
         effective_grade = card.grade
-        tags: List[str] = [f"round_{hit.search_round}", f"provider:{hit.provider}"]
+        tags: List[str] = [
+            f"round_{hit.search_round}",
+            f"provider:{hit.provider}",
+            f"depth:{reading_depth.value}",
+            f"tier:{source_tier.value}",
+        ]
         if verify.status == VerificationStatus.FAILED:
-            # Downgrade unverified / failed bibliographic metadata to lowest GRADE tier
             effective_grade = EvidenceGrade.MEDIA_OPINION
             tags.append("CITATION_VERIFICATION_FAILED")
+        elif verify.status == VerificationStatus.GREY_VERIFIED:
+            tags.append("GREY_LITERATURE")
 
         triples = [
             EvidenceClaimTriple(
@@ -138,9 +158,15 @@ class SnowballRetriever:
                 subject=t.subject,
                 predicate=t.predicate,
                 obj=t.obj,
+                claim_type=t.claim_type,
+                statement=t.statement or f"{t.subject} {t.predicate} {t.obj}",
+                section=t.section,
+                evidence_loc=t.evidence_loc,
+                effect_direction=t.effect_direction,
                 quote=t.quote,
                 quantitative_value=t.quantitative_value,
                 quantitative_unit=t.quantitative_unit,
+                quantitative_summary=t.quantitative_summary,
                 boundary_tags=t.boundary_tags,
             )
             for t in card.triples
@@ -156,10 +182,19 @@ class SnowballRetriever:
             url=hit.url,
             sample_size=max(0, card.sample_size),
             grade=effective_grade,
+            source_tier=source_tier,
+            reading_depth=reading_depth,
             domain_match=card.domain_match,
             verification_status=verify.status,
             verification_reason=verify.reason,
             abstract_summary=card.abstract_summary,
+            problem_summary=card.problem_summary,
+            method_summary=card.method_summary,
+            key_results_summary=card.key_results_summary,
+            assumptions=card.assumptions,
+            limitations=card.limitations,
+            citation_count=hit.citation_count,
+            references_ids=hit.references_ids[:10],
             quarantine_verified=env.quarantine_verified,
             tags=tags,
             triples=triples,

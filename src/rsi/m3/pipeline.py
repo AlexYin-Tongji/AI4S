@@ -274,7 +274,14 @@ class M3DesignSelectionPipeline:
             elif status == "PROTOCOL_INFEASIBLE":
                 failed_code = previous_design.execution_spec.get("python_experiment") or previous_design.execution_spec.get("computational_experiment")
                 last_failure = f"前版诊断：{tel.get('infeasible_reason')}\n" + json.dumps(failed_code,ensure_ascii=False)[:16000]
+        projected_m3 = self.kb.projector.project_for_stage(
+            m3_ctx,
+            "M3_DESIGN",
+            focus_node_ids=objective.minimal_sufficient_node_ids,
+            focus_edge_ids=objective.minimal_sufficient_edge_ids,
+        )
         user_prompt = (
+            f"{projected_m3.rendered_prompt}\n\n"
             f"子问题：{objective.problem_statement}\n"
             f"收敛轨道：{objective.convergence_track.value}\n"
             f"当前可执行通道：{', '.join(executable)}\n"

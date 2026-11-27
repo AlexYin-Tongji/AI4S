@@ -12,7 +12,14 @@ from rsi.anchor.camel_guard import AnchorViolationError, CaMeLGuard
 from rsi.config import RSISettings
 from rsi.evolve.registry import EvolveBlockRegistry
 from rsi.kb.manager import KnowledgeBase
-from rsi.kb.models import CompetingHypothesis, HypothesisSet
+from rsi.kb.models import (
+    ClaimRef,
+    CompetingHypothesis,
+    HypothesisCard,
+    HypothesisSet,
+    PAGPatchProposal,
+    ProvenanceBundle,
+)
 from rsi.llm.gateway import LLMGateway, model_activity
 from rsi.m1.pipeline import CharterNotLockedError
 from rsi.m1.schemas import InquiryObjective
@@ -34,7 +41,7 @@ from rsi.m2.schemas import (
     SandboxCheckResult,
     SharedParameterSpace,
 )
-from rsi.types import CallerContext, ModuleRole
+from rsi.types import CallerContext, HypothesisRole, ModuleRole
 
 
 class MissingObjectiveError(RuntimeError):
@@ -358,12 +365,59 @@ class M2HypothesisPipeline:
         if param_space is not None:
             dedup_payload["parameter_space"] = param_space.model_dump(mode="json")
 
+        # Build fine-grained spatial provenance bundle linking M2 hypotheses -> T1 PAG edges & T3 claims
+        t1_snapshot = self.kb.t1.replay(m2_ctx)
+        grounded_claim_refs: List[ClaimRef] = []
+        seen_c: set[tuple[str, str]] = set()
+        for eid in objective.minimal_sufficient_edge_ids:
+            edge = t1_snapshot.edges.get(eid)
+            if edge:
+                for cref in edge.claim_refs:
+                    if (cref.paper_id, cref.claim_id) not in seen_c:
+                        seen_c.add((cref.paper_id, cref.claim_id))
+                        grounded_claim_refs.append(cref)
+        for brief in objective.t3_evidence_briefs:
+            if not any(c.paper_id == brief.source_id for c in grounded_claim_refs):
+                grounded_claim_refs.append(
+                    ClaimRef(
+                        paper_id=brief.source_id,
+                        claim_id=f"brief_{brief.source_id}",
+                        quote="; ".join(brief.matched_triples[:2]),
+                    )
+                )
+        open_issues = self.kb.t2.list_issues(m2_ctx)
+        matching_issue = next(
+            (
+                iss
+                for iss in open_issues
+                if any(eid in iss.target_edge_ids for eid in objective.minimal_sufficient_edge_ids)
+            ),
+            open_issues[0] if open_issues else None,
+        )
+        base_provenance = ProvenanceBundle(
+            pag_edge_ids=list(objective.minimal_sufficient_edge_ids),
+            pag_node_ids=list(objective.minimal_sufficient_node_ids),
+            claim_refs=grounded_claim_refs[:8],
+            issue_ids=[matching_issue.issue_id] if matching_issue else [],
+        )
+        primary_edge_id = objective.minimal_sufficient_edge_ids[0] if objective.minimal_sufficient_edge_ids else None
+        null_summary = next(
+            (x.summary for x in draft.competing_hypotheses if x.role == HypothesisRole.NULL_BASELINE),
+            "Baseline control model",
+        )
+
         for item in draft.competing_hypotheses:
             rel_ref = f"models/{hset_id}_{item.hid}.py"
             abs_file = self.kb.project_dir / rel_ref
             abs_file.write_text(item.model_program_code.strip() + "\n", encoding="utf-8")
             model_files[item.hid] = rel_ref
             sr = sandbox_by_hid[item.hid]
+            patch = PAGPatchProposal(
+                patch_type="REFUTE_EDGE" if item.role == HypothesisRole.NULL_BASELINE else "CONFIRM_EDGE",
+                target_edge_id=primary_edge_id,
+                target_node_ids=list(objective.minimal_sufficient_node_ids),
+                summary=item.summary[:160],
+            )
             competing_models.append(
                 CompetingHypothesis(
                     hid=item.hid,
@@ -376,6 +430,8 @@ class M2HypothesisPipeline:
                     baseline_marginals=item.baseline_marginals,
                     program_sha256=sr.program_sha256,
                     probe_predictive_dist=sr.probe_predictive_dist,
+                    grounded_in=base_provenance,
+                    proposed_pag_patch=patch,
                 )
             )
 
@@ -397,10 +453,41 @@ class M2HypothesisPipeline:
             supersedes_id=supersedes_id,
             parent_objective_id=objective.objective_id,
             parent_objective_hash=objective.objective_hash,
+            target_issue_id=matching_issue.issue_id if matching_issue else None,
             dedup_summary=dedup_payload,
             critique_summary=critique_report.model_dump(mode="json"),
         )
         locked_hset = self.kb.t2.preregister_hypothesis_set(m2_ctx, hset)
+
+        # Synchronize V3 graph-anchored HypothesisCards into simplified T2 ledger
+        for ch in locked_hset.competing_hypotheses:
+            if ch.role == HypothesisRole.NULL_BASELINE:
+                continue
+            criteria = "; ".join(
+                f"{fp.metric}: {fp.severe_falsification_rule}" for fp in ch.falsifiable_predictions
+            ) or f"显著优于基线 ({null_summary[:80]}) 且通过后验预测检验"
+            card = HypothesisCard(
+                hypothesis_id=f"hyp_{locked_hset.hypothesis_set_id}_{ch.hid}",
+                competing_group_id=locked_hset.hypothesis_set_id,
+                target_issue_id=matching_issue.issue_id if matching_issue else None,
+                title=f"{ch.hid}: {ch.summary[:64]}",
+                mechanism_statement=ch.summary,
+                baseline_ref=null_summary[:180],
+                falsifiable_criteria=criteria,
+                proposed_pag_patch=ch.proposed_pag_patch or PAGPatchProposal(
+                    patch_type="CONFIRM_EDGE",
+                    target_edge_id=primary_edge_id,
+                    target_node_ids=list(objective.minimal_sufficient_node_ids),
+                    summary=ch.summary[:160],
+                ),
+                grounded_in=ch.grounded_in,
+                linked_hypothesis_set_id=locked_hset.hypothesis_set_id,
+            )
+            try:
+                self.kb.t2.preregister_hypothesis_card(m2_ctx, card)
+            except Exception:
+                pass
+
         record("PREREGISTERED", revision_rounds_used, hypothesis_set_id=locked_hset.hypothesis_set_id)
 
         return PreregisteredHypothesisPackage(

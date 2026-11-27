@@ -72,7 +72,8 @@ class SnapshotRecord(BaseModel):
     head_event_seq: int
     head_event_hash: str
     content_hash: str
-    metadata: Dict[str, Any]
+    layer_hashes: Dict[str, str] = {}
+    metadata: Dict[str, Any] = {}
 
 
 class ImmutableEventLedger:
@@ -113,10 +114,17 @@ class ImmutableEventLedger:
                     head_event_seq INTEGER NOT NULL,
                     head_event_hash TEXT NOT NULL,
                     content_hash TEXT NOT NULL,
+                    layer_hashes_json TEXT NOT NULL DEFAULT '{}',
+                    state_json TEXT,
                     metadata_json TEXT NOT NULL
                 );
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(immutable_snapshots)").fetchall()}
+            if "layer_hashes_json" not in cols:
+                conn.execute("ALTER TABLE immutable_snapshots ADD COLUMN layer_hashes_json TEXT NOT NULL DEFAULT '{}'")
+            if "state_json" not in cols:
+                conn.execute("ALTER TABLE immutable_snapshots ADD COLUMN state_json TEXT")
 
     def _compute_event_hash(
         self,
@@ -272,10 +280,15 @@ class ImmutableEventLedger:
         label: str,
         content_payload: Dict[str, Any],
         metadata: Optional[Dict[str, Any]] = None,
+        store_state: bool = True,
     ) -> SnapshotRecord:
         report = self.verify_chain_integrity()
         if not report.ok:
             raise RuntimeError(f"Cannot freeze snapshot on corrupted ledger: {report.reason}")
+        layer_hashes: Dict[str, str] = {}
+        for layer_key in ("t0", "t1", "t2", "t3", "vault"):
+            if layer_key in content_payload:
+                layer_hashes[layer_key] = canonical_hash(content_payload[layer_key])
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT seq, event_hash FROM immutable_events ORDER BY seq DESC LIMIT 1"
@@ -287,12 +300,13 @@ class ImmutableEventLedger:
             created_at = datetime.now(timezone.utc).isoformat()
             content_hash = canonical_hash(content_payload)
             meta = metadata or {}
+            state_str = canonical_json(content_payload) if store_state else None
             conn.execute(
                 """
                 INSERT INTO immutable_snapshots (
                     snapshot_id, label, created_at, head_event_seq,
-                    head_event_hash, content_hash, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    head_event_hash, content_hash, layer_hashes_json, state_json, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     snapshot_id,
@@ -301,6 +315,8 @@ class ImmutableEventLedger:
                     head_seq,
                     head_hash,
                     content_hash,
+                    canonical_json(layer_hashes),
+                    state_str,
                     canonical_json(meta),
                 ),
             )
@@ -311,7 +327,22 @@ class ImmutableEventLedger:
             head_event_seq=head_seq,
             head_event_hash=head_hash,
             content_hash=content_hash,
+            layer_hashes=layer_hashes,
             metadata=meta,
+        )
+
+    @staticmethod
+    def _row_to_snapshot(row: sqlite3.Row) -> SnapshotRecord:
+        raw_layers = row["layer_hashes_json"] if "layer_hashes_json" in row.keys() else "{}"
+        return SnapshotRecord(
+            snapshot_id=row["snapshot_id"],
+            label=row["label"],
+            created_at=row["created_at"],
+            head_event_seq=int(row["head_event_seq"]),
+            head_event_hash=row["head_event_hash"],
+            content_hash=row["content_hash"],
+            layer_hashes=json.loads(raw_layers or "{}"),
+            metadata=json.loads(row["metadata_json"]),
         )
 
     def get_snapshot(self, label: str) -> Optional[SnapshotRecord]:
@@ -322,12 +353,23 @@ class ImmutableEventLedger:
             ).fetchone()
         if row is None:
             return None
-        return SnapshotRecord(
-            snapshot_id=row["snapshot_id"],
-            label=row["label"],
-            created_at=row["created_at"],
-            head_event_seq=int(row["head_event_seq"]),
-            head_event_hash=row["head_event_hash"],
-            content_hash=row["content_hash"],
-            metadata=json.loads(row["metadata_json"]),
-        )
+        return self._row_to_snapshot(row)
+
+    def list_snapshots(self) -> List[SnapshotRecord]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM immutable_snapshots ORDER BY rowid ASC").fetchall()
+        return [self._row_to_snapshot(r) for r in rows]
+
+    def get_snapshot_state(self, snapshot_id_or_label: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT state_json FROM immutable_snapshots
+                WHERE snapshot_id = ? OR label = ?
+                ORDER BY rowid DESC LIMIT 1
+                """,
+                (snapshot_id_or_label, snapshot_id_or_label),
+            ).fetchone()
+        if row is None or not row["state_json"]:
+            return None
+        return json.loads(row["state_json"])

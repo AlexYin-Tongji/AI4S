@@ -10,19 +10,25 @@ from rsi.anchor.data_vault import DataVaultEntry
 from rsi.anchor.ledger import SnapshotRecord
 from rsi.evolve.trace_store import M0AlignmentDiff
 from rsi.kb.models import (
+    CanonicalTerm,
+    EvalAnchor,
     HardCoreAxiom,
     ModelingRouteDraft,
     OpenConflict,
     OperationalDefinition,
     PublicDatasetMeta,
+    ResearchIssue,
     ResearchProgramCharter,
     ResearchScope,
     VariableNode,
 )
 from rsi.types import (
+    ClaimType,
+    EffectSign,
     EvidenceGrade,
     HAGDecision,
     PAGEndpoint,
+    RelationKind,
     ResearchParadigm,
     VariableRole,
 )
@@ -95,7 +101,11 @@ class RawSearchHit(BaseModel):
     doi: Optional[str] = None
     arxiv_id: Optional[str] = None
     url: Optional[str] = None
+    oa_pdf_url: Optional[str] = None
     raw_text: str = ""
+    full_text: str = ""
+    citation_count: int = 0
+    references_ids: List[str] = Field(default_factory=list)
     is_dataset_candidate: bool = False
     search_round: int = 1
 
@@ -104,14 +114,20 @@ class QuarantinedTripleExtraction(BaseModel):
     subject: str
     predicate: str
     obj: str
+    claim_type: ClaimType = ClaimType.CAUSAL_MECHANISM
+    statement: str = ""
+    section: str = ""
+    evidence_loc: str = ""
+    effect_direction: EffectSign = EffectSign.UNKNOWN
     quote: str = ""
     quantitative_value: Optional[float] = None
     quantitative_unit: Optional[str] = None
+    quantitative_summary: str = ""
     boundary_tags: Dict[str, str] = Field(default_factory=dict)
 
 
 class QuarantinedEvidenceCard(BaseModel):
-    """Structured card produced ONLY by tool-free Q-LLM from untrusted external text."""
+    """Structured PaperCard produced ONLY by tool-free Q-LLM from untrusted external text."""
 
     title: str
     pub_year: int = 2025
@@ -121,6 +137,11 @@ class QuarantinedEvidenceCard(BaseModel):
     is_topic_relevant: bool = True
     domain_match: float = Field(default=0.8, gt=0.0, le=1.0)
     abstract_summary: str = ""
+    problem_summary: str = ""
+    method_summary: str = ""
+    key_results_summary: str = ""
+    assumptions: List[str] = Field(default_factory=list)
+    limitations: List[str] = Field(default_factory=list)
     triples: List[QuarantinedTripleExtraction] = Field(default_factory=list)
     is_public_dataset: bool = False
     dataset_name: Optional[str] = None
@@ -130,29 +151,50 @@ class QuarantinedEvidenceCard(BaseModel):
 
 
 # ============================================================
-# M0-3: Four-Tier KB Bootstrap Plan
+# M0-3: Bottom-Up Four-Tier KB Bootstrap Plan (T3 -> T1 -> T0 -> T2)
 # ============================================================
 class BootstrapFactorProposal(BaseModel):
     node_id: str
     name: str
+    symbol: str = ""
     role: VariableRole
     description: str = ""
+    aliases: List[str] = Field(default_factory=list)
     unit: Optional[str] = None
     value_range: Optional[Tuple[float, float]] = None
     prior_support_ratio: float = Field(default=0.65, ge=0.05, le=0.95)
     prior_proportion_guess: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     suspected_endpoint: PAGEndpoint = PAGEndpoint.PARTIAL_UV
     supporting_source_ids: List[str] = Field(default_factory=list)
+    supporting_claim_ids: List[str] = Field(default_factory=list)
+
+
+class BootstrapEdgeProposal(BaseModel):
+    """Multi-hop PAG mechanism / trade-off / regime edge proposal grounded in T3 claims."""
+
+    source_id: str
+    target_id: str
+    relation_kind: RelationKind = RelationKind.CAUSAL_EFFECT
+    effect_sign: EffectSign = EffectSign.UNKNOWN
+    effect_summary: str = ""
+    condition_context: str = "global"
+    prior_support_ratio: float = Field(default=0.65, ge=0.05, le=0.95)
+    suspected_endpoint: PAGEndpoint = PAGEndpoint.PARTIAL_UV
+    supporting_source_ids: List[str] = Field(default_factory=list)
+    supporting_claim_ids: List[str] = Field(default_factory=list)
 
 
 class BootstrapPlan(BaseModel):
     scope: ResearchScope
+    glossary: List[CanonicalTerm] = Field(default_factory=list)
     axioms: List[HardCoreAxiom]
-    operational_definitions: List[OperationalDefinition]
+    operational_definitions: List[OperationalDefinition] = Field(default_factory=list)
+    eval_anchor: Optional[EvalAnchor] = None
     outcome_node_id: str
     outcome_node_name: str
     factors: List[BootstrapFactorProposal]
-    modeling_routes: List[ModelingRouteDraft]
+    proposed_edges: List[BootstrapEdgeProposal] = Field(default_factory=list)
+    modeling_routes: List[ModelingRouteDraft] = Field(default_factory=list)
 
 
 # ============================================================
@@ -167,8 +209,10 @@ class Card1ScopeAndSlots(BaseModel):
 
 
 class Card2T0Constraints(BaseModel):
+    glossary: List[CanonicalTerm] = Field(default_factory=list)
     axioms: List[HardCoreAxiom]
     operational_definitions: List[OperationalDefinition]
+    eval_anchor: Optional[EvalAnchor] = None
 
 
 class EdgeHeatmapRow(BaseModel):
@@ -176,9 +220,13 @@ class EdgeHeatmapRow(BaseModel):
     source_name: str
     target_name: str
     pag_endpoint: str
+    relation_kind: str = "CAUSAL_EFFECT"
+    condition_context: str = "global"
     uncertainty_u: float
     conflict_score: float
     w_lit_post: float
+    supporting_source_ids: List[str] = Field(default_factory=list)
+    claim_count: int = 0
 
 
 class Card3T1Skeleton(BaseModel):
@@ -189,6 +237,7 @@ class Card3T1Skeleton(BaseModel):
 
 
 class Card4T2ConflictsAndRoutes(BaseModel):
+    open_issues: List[ResearchIssue] = Field(default_factory=list)
     open_conflicts: List[OpenConflict]
     modeling_routes: List[ModelingRouteDraft]
 
@@ -198,6 +247,8 @@ class SourceBrief(BaseModel):
     title: str
     pub_year: int
     grade: str
+    source_tier: str = "PREPRINT"
+    reading_depth: str = "ABSTRACT_ONLY"
     ess_single: float
     verification_status: str
     tags: List[str] = Field(default_factory=list)

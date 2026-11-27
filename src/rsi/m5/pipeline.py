@@ -15,7 +15,14 @@ from rsi.anchor.math_engine import decide_five_state_verdict
 from rsi.config import RSISettings
 from rsi.evolve.trace_store import InnerLoopDiagnosticTrace, MetaTraceStore
 from rsi.kb.manager import KnowledgeBase
-from rsi.kb.models import ACEOperation, ACEOperationType, AnomalyResidual, HypothesisSet
+from rsi.kb.models import (
+    ACEOperation,
+    ACEOperationType,
+    AnomalyResidual,
+    ExperimentRef,
+    HypothesisSet,
+    ResearchIssue,
+)
 from rsi.kb.t3_cold_pool import CONFLICT_DOMAIN_TAG
 from rsi.llm.gateway import LLMGateway
 from rsi.m1.schemas import ConvergenceTrack
@@ -30,7 +37,16 @@ from rsi.m5.schemas import (
     M5RunRequest,
     NextRouteAction,
 )
-from rsi.types import CallerContext, EvidenceScope, HypothesisRole, ModuleRole, VerdictCode
+from rsi.types import (
+    CallerContext,
+    EvidenceScope,
+    HypothesisRole,
+    HypothesisStatus,
+    IssueKind,
+    IssueStatus,
+    ModuleRole,
+    VerdictCode,
+)
 
 M5_STREAM = "M5_AUDIT"
 OBSERVED_SOURCES = {"real_uploaded_csv", "public_observed_csv"}
@@ -556,11 +572,36 @@ class M5AuditRefinementPipeline:
                 ),
             )
             anomaly_id = anom.anomaly_id
+            self.kb.t2.upsert_issue(
+                m5_ctx,
+                ResearchIssue(
+                    issue_id=f"iss_{anom.anomaly_id}",
+                    kind=IssueKind.ANOMALY,
+                    title=f"范式异常：{parent_obj.selected_subgraph_title[:48]}",
+                    summary=anom.description,
+                    target_node_ids=list(parent_obj.minimal_sufficient_node_ids),
+                    target_edge_ids=list(parent_obj.minimal_sufficient_edge_ids),
+                    run_ids=[tel.telemetry_id],
+                ),
+            )
         elif blind_report.all_passed:
-            # Apply ACE atomic edge updates (physically separated in T1 by evidence_scope)
+            # Apply ACE atomic edge updates with structured ExperimentRef spatial provenance
             for eid, upd in tel.empirical_edge_updates.items():
                 if eid in t1_before.edges and t1_before.edges[eid].active:
-                    payload = {"edge_id": eid, "evidence_scope": evidence_scope.value, **upd}
+                    exp_ref = ExperimentRef(
+                        hypothesis_id=hset.hypothesis_set_id,
+                        telemetry_id=tel.telemetry_id,
+                        evidence_scope=evidence_scope,
+                        effect_summary=f"verdict={verdict.value}, BF_null={bf_best_null:.2f}, KL={realized_kl:.3f} bits",
+                    )
+                    payload = {
+                        "edge_id": eid,
+                        "evidence_scope": evidence_scope.value,
+                        "telemetry_id": tel.telemetry_id,
+                        "hypothesis_id": hset.hypothesis_set_id,
+                        "experiment_ref": exp_ref.model_dump(mode="json"),
+                        **upd,
+                    }
                     self.kb.t1.apply_operation(
                         m5_ctx,
                         ACEOperation(
@@ -599,6 +640,19 @@ class M5AuditRefinementPipeline:
                             self.kb.t3.tag_source(anchor_ctx, sid, CONFLICT_DOMAIN_TAG)
                         except KeyError:
                             pass
+                if e.recommend_regime_split:
+                    self.kb.t2.upsert_issue(
+                        m5_ctx,
+                        ResearchIssue(
+                            issue_id=f"iss_split_{e.edge_id[:20]}",
+                            kind=IssueKind.CONFLICT,
+                            title=f"数学引擎建议条件分裂：{e.edge_id}",
+                            summary=f"实证更新后冲突度 c={e.conflict_score:.2f} 超过分裂阈值，存在未控调节条件（Regime）。",
+                            target_node_ids=[e.source_id, e.target_id],
+                            target_edge_ids=[e.edge_id],
+                            run_ids=[tel.telemetry_id],
+                        ),
+                    )
 
         # 6. Append audit score to T2 & update M1 stagnation tracker
         self.kb.t2.append_audit_score(
@@ -661,6 +715,51 @@ class M5AuditRefinementPipeline:
             },
         )
         finalized = self._archive_audit(out)
+
+        # Synchronize V3 HypothesisCards, resolve closed issues/conflicts, and freeze 4-tier epoch checkpoint
+        card_status = (
+            HypothesisStatus.SUPPORTED
+            if verdict == VerdictCode.CONVERGED_SUPPORT
+            else (
+                HypothesisStatus.REFUTED
+                if verdict == VerdictCode.CONVERGED_FALSIFIED
+                else HypothesisStatus.INCONCLUSIVE
+            )
+        )
+        for card in self.kb.t2.list_hypothesis_cards(m5_ctx):
+            if card.linked_hypothesis_set_id == hset.hypothesis_set_id:
+                self.kb.t2.append_hypothesis_audit(
+                    m5_ctx,
+                    card.hypothesis_id,
+                    card_status,
+                    {
+                        "audit_id": finalized.audit_id,
+                        "telemetry_id": tel.telemetry_id,
+                        "verdict": verdict.value,
+                        "evidence_scope": evidence_scope.value,
+                        "summary": finalized.explanation_markdown[:240],
+                    },
+                )
+        if verdict in (VerdictCode.CONVERGED_SUPPORT, VerdictCode.CONVERGED_FALSIFIED) and blind_report.all_passed:
+            scoped_edges = set(parent_obj.minimal_sufficient_edge_ids)
+            for iss in self.kb.t2.list_issues(m5_ctx, status=IssueStatus.OPEN):
+                if iss.issue_id == hset.target_issue_id or (scoped_edges & set(iss.target_edge_ids)):
+                    self.kb.t2.resolve_issue(
+                        m5_ctx,
+                        iss.issue_id,
+                        resolved_by_hypothesis_id=hset.hypothesis_set_id,
+                        resolved_by_audit_id=finalized.audit_id,
+                    )
+            for anom in self.kb.t2.list_anomalies(m5_ctx):
+                if not anom.resolved and anom.hypothesis_set_id == hset.hypothesis_set_id:
+                    self.kb.t2.resolve_anomaly(m5_ctx, anom.anomaly_id, resolved_by_audit_id=finalized.audit_id)
+        if blind_report.all_passed and ace_count > 0:
+            self.kb.freeze_epoch_snapshot(
+                anchor_ctx,
+                label=f"KB_audit_{finalized.audit_id}",
+                metadata={"audit_id": finalized.audit_id, "verdict": verdict.value, "ace_ops": ace_count},
+            )
+
         # Emit sanitized cross-round diagnostic trace to MetaTraceStore for M6 (Section 3 & Table 7)
         if self.trace_store is not None:
             self.trace_store.save_m5_trace(

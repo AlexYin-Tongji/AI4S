@@ -16,8 +16,8 @@ from rsi.types import CallerContext, VariableRole
 
 
 def _compute_reachable_nodes(state: T1GraphState) -> tuple[Set[str], Set[str]]:
-    """Compute active node IDs causally/associatively reachable to any OUTCOME goal node."""
-    outcome_ids = {n.node_id for n in state.active_nodes() if n.role == VariableRole.OUTCOME}
+    """Compute active node IDs causally/associatively reachable to any OUTCOME/METRIC goal node."""
+    outcome_ids = {n.node_id for n in state.active_nodes() if n.role.is_outcome_like()}
     if not outcome_ids:
         return set(), set()
 
@@ -146,7 +146,7 @@ class SubgraphTensionScorer:
 
         outcome_ids, reachable_ids = _compute_reachable_nodes(t1)
         moderators = [
-            n for n in active_nodes.values() if n.role == VariableRole.LATENT_MODERATOR
+            n for n in active_nodes.values() if n.role.is_regime_like()
         ]
         moderator_ids = [m.node_id for m in moderators]
         has_global_anomaly = bool(open_anomalies) or entry_reason == M1EntryReason.ANOMALY_REENTRY
@@ -341,7 +341,7 @@ class SubgraphTensionScorer:
 
         # 4. Unreachable / isolated nodes (explicitly scored Priority = 0.0 per I_reach=0)
         for nid, node in sorted(active_nodes.items()):
-            if nid in reachable_ids or node.role == VariableRole.OUTCOME:
+            if nid in reachable_ids or node.role.is_outcome_like():
                 continue
             sg_id = f"sg_isolated_{nid}"
             if sg_id in seen_ids:

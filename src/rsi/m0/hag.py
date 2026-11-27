@@ -52,10 +52,12 @@ class HAGController:
     ) -> CalibrationPackage:
         # Card 1 & 2 (T0)
         scope = kb.t0.get_scope(ctx)
+        glossary = kb.t0.list_glossary(ctx)
         axioms = kb.t0.list_axioms(ctx)
         defs = kb.t0.list_definitions(ctx)
+        eval_anchor = kb.t0.get_eval_anchor(ctx)
 
-        # Card 3 (T1 skeleton + heatmap + proportion preview)
+        # Card 3 (T1 skeleton + heatmap + spatial provenance preview)
         t1_state = kb.t1.replay(ctx)
         active_nodes = t1_state.active_nodes()
         node_names = {n.node_id: n.name for n in active_nodes}
@@ -67,9 +69,13 @@ class HAGController:
                     source_name=node_names.get(e.source_id, e.source_id),
                     target_name=node_names.get(e.target_id, e.target_id),
                     pag_endpoint=e.pag_endpoint.value,
+                    relation_kind=e.relation_kind.value,
+                    condition_context=e.condition_context,
                     uncertainty_u=e.opinion_u,
                     conflict_score=e.conflict_score,
                     w_lit_post=e.w_lit_post,
+                    supporting_source_ids=list(e.supporting_source_ids),
+                    claim_count=len(e.claim_refs),
                 )
             )
         edge_rows.sort(key=lambda r: (r.conflict_score, r.uncertainty_u), reverse=True)
@@ -79,7 +85,8 @@ class HAGController:
             for fid, prop in zip(cluster.factor_node_ids, cluster.posterior_proportions):
                 proportion_preview[node_names.get(fid, fid)] = round(prop, 4)
 
-        # Card 4 (T2 conflicts + modeling routes)
+        # Card 4 (T2 open issues + conflicts + modeling routes)
+        issues = kb.t2.list_issues(ctx)
         conflicts = kb.t2.list_open_conflicts(ctx)
         routes = kb.t2.list_route_drafts(ctx)
 
@@ -93,6 +100,8 @@ class HAGController:
                 title=s.title,
                 pub_year=s.pub_year,
                 grade=s.grade.value,
+                source_tier=s.source_tier.value,
+                reading_depth=s.reading_depth.value,
                 ess_single=s.ess_single,
                 verification_status=s.verification_status.value,
                 tags=s.tags,
@@ -111,8 +120,10 @@ class HAGController:
                 draft_scope=scope,
             ),
             card2_t0=Card2T0Constraints(
+                glossary=glossary,
                 axioms=axioms,
                 operational_definitions=defs,
+                eval_anchor=eval_anchor,
             ),
             card3_t1=Card3T1Skeleton(
                 nodes=active_nodes,
@@ -121,6 +132,7 @@ class HAGController:
                 proportion_prior_preview=proportion_preview,
             ),
             card4_t2=Card4T2ConflictsAndRoutes(
+                open_issues=issues,
                 open_conflicts=conflicts,
                 modeling_routes=routes,
             ),

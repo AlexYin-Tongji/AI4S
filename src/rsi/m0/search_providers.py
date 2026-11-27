@@ -87,6 +87,8 @@ class OpenAlexSearchProvider(SearchProvider):
                 else ""
             )
             year = item.get("publication_year")
+            oa_url = (item.get("open_access") or {}).get("oa_url") if isinstance(item.get("open_access"), dict) else None
+            refs = [r for r in (item.get("referenced_works") or [])[:10] if isinstance(r, str)]
             hits.append(
                 RawSearchHit(
                     provider=self.name,
@@ -96,7 +98,150 @@ class OpenAlexSearchProvider(SearchProvider):
                     venue=venue,
                     doi=doi,
                     url=item.get("id"),
+                    oa_pdf_url=oa_url,
                     raw_text=f"Title: {title}\nVenue: {venue}\nYear: {year}\nAbstract: {abstract}",
+                    citation_count=int(item.get("cited_by_count") or 0),
+                    references_ids=refs,
+                    is_dataset_candidate=(round_num == 3 or "dataset" in title.lower()),
+                    search_round=round_num,
+                )
+            )
+        return hits
+
+    async def fetch_works_by_ids(self, openalex_ids: List[str], round_num: int = 2) -> List[RawSearchHit]:
+        """Backward citation snowballing via OpenAlex referenced_works IDs."""
+        clean_ids = [oid.rsplit("/", 1)[-1] for oid in openalex_ids if oid]
+        if not clean_ids:
+            return []
+        params: Dict[str, Any] = {
+            "filter": f"openalex:{'|'.join(clean_ids[:8])}",
+            "per-page": min(8, len(clean_ids)),
+        }
+        if self.mailto:
+            params["mailto"] = self.mailto
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                resp = await client.get("https://api.openalex.org/works", params=params)
+                resp.raise_for_status()
+                data = resp.json()
+        except httpx.HTTPError:
+            return []
+        return self._parse_items(data.get("results", []), round_num=round_num)
+
+    async def fetch_citing_works(self, doi: str, limit: int = 4, round_num: int = 2) -> List[RawSearchHit]:
+        """Forward citation snowballing via OpenAlex cites filter."""
+        clean_doi = doi.strip().removeprefix("https://doi.org/").removeprefix("http://doi.org/")
+        if not clean_doi:
+            return []
+        params: Dict[str, Any] = {
+            "filter": f"cites:https://doi.org/{clean_doi}",
+            "sort": "cited_by_count:desc",
+            "per-page": max(1, min(limit, 8)),
+        }
+        if self.mailto:
+            params["mailto"] = self.mailto
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                resp = await client.get("https://api.openalex.org/works", params=params)
+                resp.raise_for_status()
+                data = resp.json()
+        except httpx.HTTPError:
+            return []
+        return self._parse_items(data.get("results", []), round_num=round_num)
+
+    def _parse_items(self, items: List[Dict[str, Any]], round_num: int) -> List[RawSearchHit]:
+        hits: List[RawSearchHit] = []
+        for item in items:
+            title = item.get("display_name") or item.get("title") or ""
+            if not title:
+                continue
+            abstract = _reconstruct_openalex_abstract(item.get("abstract_inverted_index"))
+            authors = [
+                a.get("author", {}).get("display_name", "")
+                for a in item.get("authorships", [])[:5]
+                if a.get("author", {}).get("display_name")
+            ]
+            doi = item.get("doi")
+            if isinstance(doi, str):
+                doi = doi.removeprefix("https://doi.org/").removeprefix("http://doi.org/")
+            venue = (
+                (item.get("primary_location") or {}).get("source", {}).get("display_name", "")
+                if isinstance((item.get("primary_location") or {}).get("source"), dict)
+                else ""
+            )
+            year = item.get("publication_year")
+            oa_url = (item.get("open_access") or {}).get("oa_url") if isinstance(item.get("open_access"), dict) else None
+            refs = [r for r in (item.get("referenced_works") or [])[:10] if isinstance(r, str)]
+            hits.append(
+                RawSearchHit(
+                    provider=self.name,
+                    title=title,
+                    authors=authors,
+                    pub_year=year,
+                    venue=venue,
+                    doi=doi,
+                    url=item.get("id"),
+                    oa_pdf_url=oa_url,
+                    raw_text=f"Title: {title}\nVenue: {venue}\nYear: {year}\nAbstract: {abstract}",
+                    citation_count=int(item.get("cited_by_count") or 0),
+                    references_ids=refs,
+                    is_dataset_candidate=(round_num == 3 or "dataset" in title.lower()),
+                    search_round=round_num,
+                )
+            )
+        return hits
+
+
+class SemanticScholarSearchProvider(SearchProvider):
+    """Free academic CS literature search via Semantic Scholar Graph API."""
+
+    name = "semantic_scholar"
+
+    def __init__(self, timeout_seconds: float = 12.0) -> None:
+        self.timeout_seconds = timeout_seconds
+
+    async def search(self, query: str, limit: int = 5, round_num: int = 1) -> List[RawSearchHit]:
+        params = {
+            "query": query,
+            "limit": max(1, min(limit, 10)),
+            "fields": "title,authors,year,venue,abstract,externalIds,url,citationCount,openAccessPdf",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                resp = await client.get("https://api.semanticscholar.org/graph/v1/paper/search", params=params)
+                if resp.status_code == 429:
+                    return []
+                resp.raise_for_status()
+                data = resp.json()
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Semantic Scholar 请求失败（{type(exc).__name__}）") from exc
+
+        hits: List[RawSearchHit] = []
+        for item in data.get("data", []):
+            title = (item.get("title") or "").strip()
+            if not title:
+                continue
+            ext = item.get("externalIds") or {}
+            doi = ext.get("DOI")
+            arxiv_id = ext.get("ArXiv")
+            oa = (item.get("openAccessPdf") or {}).get("url") if isinstance(item.get("openAccessPdf"), dict) else None
+            authors = [a.get("name", "") for a in (item.get("authors") or [])[:5] if a.get("name")]
+            abstract = item.get("abstract") or ""
+            venue = item.get("venue") or ""
+            year = item.get("year")
+            hits.append(
+                RawSearchHit(
+                    provider=self.name,
+                    title=title,
+                    authors=authors,
+                    pub_year=year,
+                    venue=venue,
+                    doi=doi,
+                    arxiv_id=arxiv_id,
+                    url=item.get("url"),
+                    oa_pdf_url=oa,
+                    raw_text=f"Title: {title}\nVenue: {venue}\nYear: {year}\nAbstract: {abstract}",
+                    citation_count=int(item.get("citationCount") or 0),
                     is_dataset_candidate=(round_num == 3 or "dataset" in title.lower()),
                     search_round=round_num,
                 )
@@ -416,6 +561,7 @@ class CompositeSearchRouter:
         providers: List[SearchProvider] = [
             OpenAlexSearchProvider(mailto=settings.openalex_email),
             ArxivSearchProvider(),
+            SemanticScholarSearchProvider(),
         ]
         if settings.tavily_api_key:
             providers.append(TavilySearchProvider(api_key=settings.tavily_api_key))

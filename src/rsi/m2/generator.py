@@ -40,14 +40,21 @@ def format_objective_context(
         + "; ".join(f"{h.hid}({h.role.value}, p={h.prior_weight}): {h.summary[:80]}" for h in hs.competing_hypotheses)
         for hs in historical_sets[-5:]
     )
+    t0_prefix = (
+        f"{charter.compiled_prompt_block}\nT0 锁定范围：{charter.scope.model_dump_json()}"
+        if charter.compiled_prompt_block
+        else (
+            f"T0 锁定目标：{charter.query_raw}\n"
+            f"T0 锁定范围：{charter.scope.model_dump_json()}"
+        )
+    )
     return (
         "请给出精炼的 parameter_space（3-8 个核心参数及上下界）以及仅用于自检与去重的轻量锚定探针 probe"
         "（4-8 行典型边界对比，硬上限 12 行；完整实验矩阵与网格扫描由 M3 负责，不要堆砌大量行）。\n"
         "互斥备选项使用 categorical 并将各行归一化为 1；不同情境下的事件发生概率用 conditional_binary："
         "每行情境独立返回 P(发生|该情境)，禁止跨行归一化，并给出 binary_outcome_labels=[未发生,发生]。"
         "每个前向模型严格按 probe.columns 顺序读取输入，并体现竞争机理间的可区分预测。\n"
-        f"T0 锁定目标：{charter.query_raw}\n"
-        f"T0 锁定范围：{charter.scope.model_dump_json()}\n"
+        f"{t0_prefix}\n"
         f"M1 界定子问题（{objective.objective_id}）：{objective.problem_statement}\n"
         f"目标参数簇：{objective.target_parameter_cluster_id or '无'} | 允许的实验通道：{', '.join(objective.allowed_empirical_channels)}\n"
         f"收敛轨道：{objective.convergence_track.value} | 推荐实证通道：{objective.recommended_channel}\n"

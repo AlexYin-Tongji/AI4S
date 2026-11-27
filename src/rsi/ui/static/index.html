@@ -59,28 +59,29 @@
           <!-- Tier Sub-navigation -->
           <div class="subtab-bar" id="kb-subtabs">
             <button class="subtab-btn active" data-kbtab="t1">
-              <span class="dot-pill t1-bg"></span>T1 因果图谱与占比
+              <span class="dot-pill t1-bg"></span>T1 PAG 机制因果图
             </button>
             <button class="subtab-btn" data-kbtab="t0">
-              <span class="dot-pill t0-bg"></span>T0 硬核与研究宪章
+              <span class="dot-pill t0-bg"></span>T0 研究起点与宪法
             </button>
             <button class="subtab-btn" data-kbtab="t2">
-              <span class="dot-pill t2-bg"></span>T2 分歧、假说与异常
+              <span class="dot-pill t2-bg"></span>T2 议题与假说账本
             </button>
             <button class="subtab-btn" data-kbtab="t3">
-              <span class="dot-pill t3-bg"></span>T3 文献冷池与数据卷
+              <span class="dot-pill t3-bg"></span>T3 文献精读卡与资产卷
             </button>
           </div>
 
-          <!-- KB Sub-view: T1 Interactive Graph + Proportions + Time Travel -->
+          <!-- KB Sub-view: T1 Interactive Graph + Evolution Diff + Time Travel -->
           <div class="kb-subpanel active" id="kb-panel-t1">
             <div class="surface-card graph-studio-card">
               <div class="card-header-row">
                 <div>
-                  <h2 class="card-title">变量与因果关系</h2>
-                  <p class="card-sub">选择变量或连线可查看证据，拖动变量可调整布局。</p>
+                  <h2 class="card-title">PAG 机制因果图谱</h2>
+                  <p class="card-sub">点击任意节点或边查看三账分离证据、原文引句血缘与数学引擎判定；拖动节点可调整布局。</p>
                 </div>
                 <div class="graph-toolbar">
+                  <button class="btn btn-outline btn-sm" id="btn-preview-projector" title="查看知识库投喂给各阶段大模型的上下文投影">投影预览</button>
                   <button class="btn btn-ghost btn-sm" id="btn-graph-zoom-out" title="缩小">－</button>
                   <button class="btn btn-ghost btn-sm" id="btn-graph-reset" title="重置视图">重置</button>
                   <button class="btn btn-ghost btn-sm" id="btn-graph-zoom-in" title="放大">＋</button>
@@ -89,13 +90,13 @@
 
               <!-- Legend -->
               <div class="graph-legend">
-                <span class="legend-item"><span class="swatch sw-outcome"></span>目标因变量</span>
-                <span class="legend-item"><span class="swatch sw-factor"></span>可观测/可控因子</span>
-                <span class="legend-item"><span class="swatch sw-mod"></span>潜在调节/混杂因子</span>
+                <span class="legend-item"><span class="swatch sw-outcome"></span>目标指标 (Metric)</span>
+                <span class="legend-item"><span class="swatch sw-factor"></span>设计/机制 (Design/Mech)</span>
+                <span class="legend-item"><span class="swatch sw-mod"></span>边界条件 (Regime)</span>
                 <span class="legend-sep">|</span>
-                <span class="legend-item"><span class="line-sw line-confirmed"></span>实证确证 (u&lt;0.25)</span>
-                <span class="legend-item"><span class="line-sw line-conflict"></span>高冲突分歧 (c≥0.30)</span>
-                <span class="legend-item"><span class="line-sw line-uncertain"></span>高无知待证 (u≥0.50)</span>
+                <span class="legend-item"><span class="line-sw line-confirmed"></span>实证确证 (--&gt;)</span>
+                <span class="legend-item"><span class="line-sw line-conflict"></span>高冲突/待分裂 (c≥0.30)</span>
+                <span class="legend-item"><span class="line-sw line-uncertain"></span>文献骨架待证 (o-&gt;)</span>
               </div>
 
               <!-- Interactive SVG Graph Canvas -->

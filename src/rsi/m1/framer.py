@@ -101,9 +101,12 @@ class ProblemFramer:
         calibrated = "\n".join(
             f"- {choice.question} {choice.value}" for choice in charter.scope.calibrated_choices.values()
         )
-        user_prompt = (
+        t0_block = charter.compiled_prompt_block or (
             f"研究总目标（T0 Charter 锁定）：{charter.query_raw}\n"
-            f"锁定研究范围：人群={charter.scope.population} | 场景={charter.scope.scenario} | 地域={charter.scope.region}\n"
+            f"锁定研究范围：人群={charter.scope.population} | 场景={charter.scope.scenario} | 地域={charter.scope.region}"
+        )
+        user_prompt = (
+            f"{t0_block}\n"
             f"人工确认的研究口径（优先于冷启动草案）：\n{calibrated or '此章程未单独记录槽位'}\n"
             f"研究范式：{charter.research_paradigm.value}\n"
             f"入口场景：{entry_reason.value}\n"
@@ -132,8 +135,8 @@ class ProblemFramer:
         valid_nodes = [nid for nid in draft.minimal_sufficient_node_ids if nid in active_nodes]
         if len(valid_nodes) < 2:
             valid_nodes = [nid for nid in selected.node_ids if nid in active_nodes]
-        # Ensure OUTCOME node is always included
-        outcome_ids = [n.node_id for n in active_nodes.values() if n.role == VariableRole.OUTCOME]
+        # Ensure OUTCOME/METRIC node is always included
+        outcome_ids = [n.node_id for n in active_nodes.values() if n.role.is_outcome_like()]
         for oid in outcome_ids:
             if oid not in valid_nodes:
                 valid_nodes.append(oid)

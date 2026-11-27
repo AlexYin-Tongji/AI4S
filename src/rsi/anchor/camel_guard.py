@@ -40,8 +40,9 @@ PERMISSION_MATRIX: Dict[PermissionKey, FrozenSet[ActionKind]] = {
     # M1 Problem Framing
     (ModuleRole.M1, ResourceKind.T0_HARDCORE): frozenset({ActionKind.READ}),
     (ModuleRole.M1, ResourceKind.T1_CAUSAL_GRAPH): frozenset({ActionKind.READ}),
-    (ModuleRole.M1, ResourceKind.T2_LEDGER): frozenset({ActionKind.READ}),
-    (ModuleRole.M1, ResourceKind.T3_COLD_POOL): frozenset({ActionKind.READ_RESTRICTED}),
+    (ModuleRole.M1, ResourceKind.T2_LEDGER): frozenset({ActionKind.READ, ActionKind.WRITE_APPEND}),
+    (ModuleRole.M1, ResourceKind.T3_COLD_POOL): frozenset({ActionKind.READ_RESTRICTED, ActionKind.WRITE_QUARANTINED}),
+    (ModuleRole.M1, ResourceKind.EXTERNAL_SEARCH): frozenset({ActionKind.EXECUTE_ANOMALY_SEARCH}),
     (ModuleRole.M1, ResourceKind.EVOLVE_BLOCK): frozenset({ActionKind.READ}),
     # M2 Candidate Hypothesis Generation
     (ModuleRole.M2, ResourceKind.T0_HARDCORE): frozenset({ActionKind.READ}),
@@ -71,7 +72,7 @@ PERMISSION_MATRIX: Dict[PermissionKey, FrozenSet[ActionKind]] = {
     (ModuleRole.M6, ResourceKind.EVOLVE_BLOCK): frozenset({ActionKind.READ, ActionKind.WRITE_EVOLVE}),
     # Frozen External Anchor (highest deterministic authority, immune to EVOLVE_BLOCK self-rewrite)
     (ModuleRole.ANCHOR, ResourceKind.T0_HARDCORE): frozenset(
-        {ActionKind.READ, ActionKind.WRITE_DRAFT, ActionKind.LOCK}
+        {ActionKind.READ, ActionKind.WRITE_DRAFT, ActionKind.LOCK, ActionKind.REVISE_CHARTER}
     ),
     (ModuleRole.ANCHOR, ResourceKind.T1_CAUSAL_GRAPH): frozenset(
         {ActionKind.READ, ActionKind.WRITE_SKELETON, ActionKind.WRITE_ACE_ATOMIC}
@@ -177,3 +178,20 @@ class CaMeLGuard:
             raise AnchorViolationError(
                 f"Prior weights must sum to 1.0 (tolerance 1e-6), got {total_w:.8f}"
             )
+
+    @staticmethod
+    def assert_v3_hypothesis_card_invariants(
+        mechanism_statement: str,
+        baseline_ref: str,
+        falsifiable_criteria: str,
+        proposed_pag_patch: Dict[str, object],
+    ) -> None:
+        """Enforce lightweight V3 graph-anchored hypothesis contract (no bureaucratic H0/probe bloat)."""
+        if not mechanism_statement or len(mechanism_statement.strip()) < 8:
+            raise AnchorViolationError("Hypothesis mechanism_statement must clearly describe a testable mechanism.")
+        if not baseline_ref or not baseline_ref.strip():
+            raise AnchorViolationError("Hypothesis must declare an explicit baseline_ref for fair comparison.")
+        if not falsifiable_criteria or len(falsifiable_criteria.strip()) < 6:
+            raise AnchorViolationError("Hypothesis must specify clear falsifiable_criteria before preregistration.")
+        if not proposed_pag_patch or not proposed_pag_patch.get("patch_type"):
+            raise AnchorViolationError("Hypothesis must anchor a proposed_pag_patch on the T1 PAG.")

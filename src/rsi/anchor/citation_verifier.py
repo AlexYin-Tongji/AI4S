@@ -39,9 +39,10 @@ def _title_similarity(a: str, b: str) -> float:
 class CitationVerifier:
     """Validates bibliographic metadata structurally and (optionally) via CrossRef / OpenAlex."""
 
-    def __init__(self, online: bool = False, timeout_seconds: float = 10.0) -> None:
+    def __init__(self, online: bool = False, timeout_seconds: float = 10.0, allow_grey_literature: bool = False) -> None:
         self.online = online
         self.timeout_seconds = timeout_seconds
+        self.allow_grey_literature = allow_grey_literature
 
     @staticmethod
     def validate_arxiv_id(arxiv_id: str, current_year: Optional[int] = None) -> tuple[bool, str]:
@@ -133,16 +134,32 @@ class CitationVerifier:
 
         ids = {"canonical_doi": canonical_doi, "canonical_arxiv_id": canonical_arxiv}
         # These adapters return original metadata directly from the official catalogs, before Q-LLM.
-        from_catalog = (retrieved_from == "openalex" and link.hostname == "openalex.org"
-                and re.fullmatch(r"/W\d+", link.path)) or (
-            retrieved_from == "arxiv" and link.hostname == "arxiv.org" and canonical_arxiv
-            and link.path == f"/abs/{canonical_arxiv}"
+        from_catalog = (
+            (retrieved_from == "openalex" and link.hostname == "openalex.org" and re.fullmatch(r"/W\d+", link.path))
+            or (retrieved_from == "arxiv" and link.hostname == "arxiv.org" and canonical_arxiv and link.path == f"/abs/{canonical_arxiv}")
+            or (retrieved_from == "semantic_scholar" and link.hostname in {"www.semanticscholar.org", "semanticscholar.org"})
         )
         if pub_year is not None and from_catalog:
             return CitationVerificationResult(status=VerificationStatus.VERIFIED,
                 reason=f"Metadata retrieved directly from {retrieved_from}", matched_title=title,
                 matched_year=pub_year, **ids)
         if not canonical_doi and not canonical_arxiv:
+            if self.allow_grey_literature and url and link.scheme == "https" and link.hostname:
+                try:
+                    async with httpx.AsyncClient(timeout=self.timeout_seconds, follow_redirects=True) as client:
+                        resp = await client.head(url)
+                        if resp.status_code >= 400:
+                            resp = await client.get(url)
+                        if 200 <= resp.status_code < 400:
+                            return CitationVerificationResult(
+                                status=VerificationStatus.GREY_VERIFIED,
+                                reason=f"灰文献链接在线可达 (HTTP {resp.status_code})，按降权灰文献准入",
+                                matched_title=title,
+                                matched_year=pub_year,
+                                **ids,
+                            )
+                except httpx.HTTPError:
+                    pass
             return CitationVerificationResult(status=VerificationStatus.FORMAT_VALID_UNCHECKED,
                 reason="缺少可独立核验的目录记录、DOI 或 arXiv ID", **ids)
 

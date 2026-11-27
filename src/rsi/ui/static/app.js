@@ -131,6 +131,10 @@
   };
 
   const ROLE_LABELS = {
+    design: { text: "可控设计 (Design)", cls: "badge-green" },
+    mechanism: { text: "中间机制 (Mechanism)", cls: "badge-blue" },
+    regime: { text: "边界条件 (Regime)", cls: "badge-purple" },
+    metric: { text: "目标指标 (Metric)", cls: "badge-teal" },
     outcome: { text: "目标因变量", cls: "badge-teal" },
     observable: { text: "可观测因子", cls: "badge-blue" },
     controllable: { text: "可控干预因子", cls: "badge-green" },
@@ -320,43 +324,49 @@
     }
 
     const activeSources = (kb.t3.sources || []).filter((s) => !(s.tags || []).includes("BANNED_BY_HUMAN"));
+    const fullTextCount = activeSources.filter((s) => s.reading_depth === "FULL_TEXT").length;
+    const openIssues = (kb.t2.issues || []).filter((i) => i.status === "OPEN");
+    const v3Hyps = kb.t2.hypotheses || [];
     const openConflicts = (kb.t2.conflicts || []).filter((c) => !c.resolved);
     const openAnomalies = (kb.t2.anomalies || []).filter((a) => !a.resolved);
+    const charterVer = kb.t0.charter?.version || 0;
+    const snapCount = (kb.snapshots || []).length;
 
-    // 1. Top 4-Tier KPI Ribbon
+    // 1. Top 4-Tier KPI Ribbon (V3 CS-First)
     $("kb-ribbon").innerHTML = `
       <div class="kpi-tile kpi-t0" data-jump-kbtab="t0">
         <div class="kpi-head">
-          <span>T0 硬核与边界</span>
-          <span class="badge ${kb.t0.locked ? "badge-green" : "badge-amber"}">${kb.t0.locked ? "已冻结" : "草案待校准"}</span>
+          <span>T0 研究起点与宪法</span>
+          <span class="badge ${kb.t0.locked ? "badge-green" : "badge-amber"}">${kb.t0.locked ? `Charter v${charterVer}` : "草案待校准"}</span>
         </div>
-        <div class="kpi-value">${(kb.t0.axioms || []).length} 公理 · ${(kb.t0.definitions || []).length} 口径</div>
-        <div class="kpi-sub">${escapeHtml(kb.t0.scope?.population || "人群边界待定")}</div>
+        <div class="kpi-value">${(kb.t0.axioms || []).length} 公理 · ${(kb.t0.glossary || []).length} 统一术语</div>
+        <div class="kpi-sub">${escapeHtml(kb.t0.scope?.scenario || kb.t0.scope?.population || "研究边界待定")}</div>
       </div>
 
       <div class="kpi-tile kpi-t1" data-jump-kbtab="t1">
         <div class="kpi-head">
-          <span>T1 实证因果图谱</span>
-          <span class="badge badge-teal">${kb.latest_audit ? "含实证后验" : "M0 文献骨架"}</span>
+          <span>T1 PAG 机制因果图</span>
+          <span class="badge badge-teal">${kb.latest_audit ? "含实证更新" : "文献先验骨架"}</span>
         </div>
         <div class="kpi-value">${kb.t1.active_nodes.length} 节点 · ${kb.t1.active_edges.length} 因果边</div>
-        <div class="kpi-sub">图谱更新 #${kb.t1_replayed_seq || 0} · ${(kb.t1.active_clusters || []).length} 参数簇</div>
+        <div class="kpi-sub">事件 #${kb.t1_replayed_seq || 0} · ${snapCount} 纪元快照</div>
       </div>
 
       <div class="kpi-tile kpi-t2" data-jump-kbtab="t2">
         <div class="kpi-head">
-          <span>T2 分歧与预注册</span>
-          <span class="badge ${openAnomalies.length ? "badge-red" : "badge-amber"}">${openAnomalies.length ? `${openAnomalies.length} 范式异常` : `${openConflicts.length} 文献分歧`}</span>
+          <span>T2 议题与假说账本</span>
+          <span class="badge ${openAnomalies.length ? "badge-red" : "badge-amber"}">${openIssues.length ? `${openIssues.length} 活跃议题` : `${openConflicts.length} 文献分歧`}</span>
         </div>
-        <div class="kpi-value">${(kb.t2.hypothesis_sets || []).length} 预注册假设群</div>
-        <div class="kpi-sub">${(kb.t2.route_drafts || []).length} 套建模路线草案</div>
+        <div class="kpi-value">${v3Hyps.length || (kb.t2.hypothesis_sets || []).length} 预注册假说${v3Hyps.length ? "卡" : "群"}</div>
+        <div class="kpi-sub">${(kb.t2.hypothesis_sets || []).length} 组竞争对比 · ${openAnomalies.length} 范式异常</div>
       </div>
 
       <div class="kpi-tile kpi-t3" data-jump-kbtab="t3">
         <div class="kpi-head">
-          <span>T3 文献与数据</span>
+          <span>T3 文献精读与资产卷</span>
+          <span class="badge badge-purple">${fullTextCount} 全文精读</span>
         </div>
-        <div class="kpi-value">${activeSources.length} 有效文献 · ${(kb.vault || []).length} 私有卷</div>
+        <div class="kpi-value">${activeSources.length} 论文卡 · ${(kb.vault || []).length} 资产卷</div>
         <div class="kpi-sub">${(kb.t3.public_datasets || []).length} 个公开数据集索引</div>
       </div>
     `;
@@ -379,33 +389,42 @@
 
   // -------------------- T1 INTERACTIVE SVG CAUSAL GRAPH --------------------
   function computeInitialLayout(nodes, width, height) {
-    const outcomes = nodes.filter((n) => n.role === "outcome");
-    const moderators = nodes.filter((n) => n.role === "latent_moderator");
-    const factors = nodes.filter((n) => n.role !== "outcome" && n.role !== "latent_moderator");
+    const outcomes = nodes.filter((n) => n.role === "outcome" || n.role === "metric");
+    const moderators = nodes.filter((n) => n.role === "latent_moderator" || n.role === "regime");
+    const designs = nodes.filter((n) => n.role === "design" || n.role === "controllable");
+    const mechanisms = nodes.filter(
+      (n) => !["outcome", "metric", "latent_moderator", "regime", "design", "controllable"].includes(n.role)
+    );
 
     const pos = {};
-    // Outcome nodes on the right
     outcomes.forEach((n, i) => {
       pos[n.node_id] = {
-        x: width - 145,
+        x: width - 140,
         y: ((i + 1) / (outcomes.length + 1)) * (height - 90) + 55,
       };
     });
 
-    // Factors arranged in 1 or 2 clean left/center columns
-    const leftCount = Math.ceil(factors.length / 2);
-    factors.forEach((n, i) => {
-      const col = factors.length > 5 && i >= leftCount ? 1 : 0;
-      const idxInCol = col === 0 ? i : i - leftCount;
-      const totalInCol = col === 0 ? (factors.length > 5 ? leftCount : factors.length) : factors.length - leftCount;
-      const x = factors.length > 5 ? (col === 0 ? 135 : 370) : 165;
-      const topPad = moderators.length ? 110 : 48;
-      const availH = height - topPad - 36;
-      const y = topPad + ((idxInCol + 0.5) / Math.max(1, totalInCol)) * availH;
-      pos[n.node_id] = { x, y };
-    });
+    const topPad = moderators.length ? 110 : 48;
+    const availH = height - topPad - 36;
+    if (designs.length && mechanisms.length) {
+      designs.forEach((n, i) => {
+        pos[n.node_id] = { x: 135, y: topPad + ((i + 0.5) / designs.length) * availH };
+      });
+      mechanisms.forEach((n, i) => {
+        pos[n.node_id] = { x: Math.round(width * 0.48), y: topPad + ((i + 0.5) / mechanisms.length) * availH };
+      });
+    } else {
+      const factors = [...designs, ...mechanisms];
+      const leftCount = Math.ceil(factors.length / 2);
+      factors.forEach((n, i) => {
+        const col = factors.length > 5 && i >= leftCount ? 1 : 0;
+        const idxInCol = col === 0 ? i : i - leftCount;
+        const totalInCol = col === 0 ? (factors.length > 5 ? leftCount : factors.length) : factors.length - leftCount;
+        const x = factors.length > 5 ? (col === 0 ? 135 : 370) : 165;
+        pos[n.node_id] = { x, y: topPad + ((idxInCol + 0.5) / Math.max(1, totalInCol)) * availH };
+      });
+    }
 
-    // Moderators along the top band
     moderators.forEach((n, i) => {
       const x = 180 + ((i + 0.5) / Math.max(1, moderators.length)) * (width - 360);
       pos[n.node_id] = { x, y: 52 };
@@ -837,9 +856,40 @@
           .join("")}
       `;
     } else {
+      const diff = kb.t1_diff_from_v0;
+      const snaps = kb.snapshots || [];
       propCard.innerHTML = `
-        <h3 class="card-title">因素贡献占比分布</h3>
-        <div class="empty-hint">当前研究尚未登记因素占比，点击上方图谱节点查看因果关系。</div>
+        <div class="card-header-row">
+          <div>
+            <h3 class="card-title">时间演化差分与检查点快照</h3>
+            <p class="card-sub">基于哈希链账本与四层统一 Merkle 快照追踪自 KB_v0 以来的图谱演进。</p>
+          </div>
+          <span class="badge badge-teal">${snaps.length} 个快照</span>
+        </div>
+        ${
+          diff
+            ? `<div style="font-size:12.5px;display:flex;flex-direction:column;gap:6px;margin-bottom:10px;">
+                <div><strong>区间：</strong>事件 #${diff.from_seq} → #${diff.to_seq} · 新增节点 ${diff.added_nodes.length} · 新增边 ${diff.added_edges.length}</div>
+                ${(diff.endpoint_transitions || []).map((t) => `<div class="lit-card" style="margin:0;padding:6px 10px;">⚡ 端点跃迁：<code>${escapeHtml(t.edge_id)}</code> (${escapeHtml(t.from)} → <strong>${escapeHtml(t.to)}</strong>)</div>`).join("")}
+                ${(diff.regime_splits || []).map((s) => `<div class="lit-card" style="margin:0;padding:6px 10px;">🔀 条件分裂：<code>${escapeHtml(s.parent_edge_id)}</code> → ${escapeHtml((s.conditions || []).join(" / "))}</div>`).join("")}
+                ${(diff.discounted_literature_edges || []).map((d) => `<div class="lit-card" style="margin:0;padding:6px 10px;">📉 卸载冲突文献边：<code>${escapeHtml(d.edge_id)}</code> (BF=${d.bf_conflict.toFixed(1)})</div>`).join("")}
+              </div>`
+            : `<div class="empty-hint" style="padding:8px 0;">冻结 KB_v0 后将自动追踪跨轮次 PAG 端点跃迁、无知度变化与条件分裂。</div>`
+        }
+        ${
+          snaps.length
+            ? `<div style="font-size:12px;">
+                <div class="inspector-label" style="margin-bottom:4px;">已冻结四层统一快照（含 Merkle 根哈希）</div>
+                ${snaps.slice(-5).reverse().map((s) => `<div class="lit-card" style="margin-bottom:6px;padding:8px;">
+                  <div class="row" style="justify-content:space-between;">
+                    <strong>${escapeHtml(s.label)}</strong>
+                    <span class="badge badge-slate mono">#${s.head_event_seq}</span>
+                  </div>
+                  <div class="mono" style="font-size:11px;color:var(--ink-muted);margin-top:2px;">Root: ${escapeHtml((s.content_hash || "").slice(0, 28))}…</div>
+                </div>`).join("")}
+              </div>`
+            : ""
+        }
       `;
     }
 
@@ -941,7 +991,27 @@
 
       <div class="split-2col">
         <div class="surface-card">
-          <h3 class="card-title">数学与领域公理 (${(t0.axioms || []).length})</h3>
+          <h3 class="card-title">统一术语与符号词典 (${(t0.glossary || []).length})</h3>
+          <p class="card-sub">消除跨论文符号打架，下游假说与实验强制对齐此词典。</p>
+          ${
+            (t0.glossary || [])
+              .map(
+                (g) => `
+              <div class="lit-card" style="margin-bottom:8px;">
+                <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                  <strong>${escapeHtml(g.canonical_name)}</strong>
+                  ${g.symbol ? `<span class="badge badge-teal mono">${escapeHtml(g.symbol)}</span>` : ""}
+                </div>
+                <div style="font-size:12.5px;color:var(--ink-secondary);">${escapeHtml(g.definition)}</div>
+                ${g.aliases?.length ? `<div style="font-size:11.5px;color:var(--ink-muted);margin-top:3px;">原文献别名：${escapeHtml(g.aliases.join("、"))}</div>` : ""}
+              </div>
+            `
+              )
+              .join("") || `<div class="empty-hint">暂无独立符号词典，冷启动提炼后将自动归并跨论文术语。</div>`
+          }
+        </div>
+        <div class="surface-card">
+          <h3 class="card-title">本次研究认定的核心公理与前提 (${(t0.axioms || []).length})</h3>
           ${
             (t0.axioms || [])
               .map(
@@ -949,9 +1019,12 @@
               <div class="lit-card" style="margin-bottom:8px;">
                 <div class="row" style="justify-content:space-between;margin-bottom:4px;">
                   <strong>${studyText(a.name)}</strong>
-                  <span class="badge ${a.status === "LOCKED" ? "badge-green" : "badge-amber"}">${studyText(a.status)}</span>
+                  <div class="row" style="gap:4px;">
+                    ${a.premise_type ? `<span class="badge badge-blue">${escapeHtml(a.premise_type)}</span>` : ""}
+                    <span class="badge ${a.status === "LOCKED" ? "badge-green" : "badge-amber"}">${studyText(a.status)}</span>
+                  </div>
                 </div>
-                <div class="scientific-formula formula-axiom">${ResearchMath.render(a.expression, escapeHtml)}</div>
+                ${a.expression ? `<div class="scientific-formula formula-axiom">${ResearchMath.render(a.expression, escapeHtml)}</div>` : ""}
                 <div style="font-size:12.5px;color:var(--ink-muted);">${studyText(a.description)}</div>
               </div>
             `
@@ -959,33 +1032,49 @@
               .join("") || `<div class="empty-hint">暂无公理</div>`
           }
         </div>
-        <div class="surface-card">
-          <h3 class="card-title">指标操作化定义 (${(t0.definitions || []).length})</h3>
-          ${
-            (t0.definitions || [])
-              .map(
-                (d) => `
-              <div class="lit-card" style="margin-bottom:8px;">
-                <div class="row" style="justify-content:space-between;margin-bottom:4px;">
-                  <strong>${studyText(d.target_construct)}</strong>
-                  <span class="badge badge-blue">${studyText(d.empirical_channel)}</span>
-                </div>
-                <div style="font-size:13px;font-weight:600;margin-bottom:4px;">${studyText(d.metric_name)}</div>
-                <div class="scientific-formula">${ResearchMath.render(d.mathematical_formula, escapeHtml)}</div>
-              </div>
-            `
-              )
-              .join("") || `<div class="empty-hint">暂无操作化定义</div>`
-          }
-        </div>
       </div>
+
+      <div class="surface-card" style="margin-top:12px;">
+        <div class="card-header-row">
+          <div>
+            <h3 class="card-title">编译后的大模型宪法注入块（V1 Prompt Block）</h3>
+            <p class="card-sub">直接作为前缀注入 M1 / M2 / M3 等下游大模型，保持全程术语与前提一致。</p>
+          </div>
+          <span class="badge badge-teal">${(t0.charter_versions || []).length || (t0.locked ? 1 : 0)} 个版本</span>
+        </div>
+        <pre style="white-space:pre-wrap;font-size:12px;background:var(--bg-subtle);padding:12px;border-radius:8px;max-height:280px;overflow:auto;">${escapeHtml(t0.compiled_prompt_block || "尚未编译")}</pre>
+      </div>
+
+      ${
+        (t0.definitions || []).length
+          ? `<div class="surface-card" style="margin-top:12px;">
+              <h3 class="card-title">指标操作化定义 (${(t0.definitions || []).length})</h3>
+              ${(t0.definitions || [])
+                .map(
+                  (d) => `
+                <div class="lit-card" style="margin-bottom:8px;">
+                  <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                    <strong>${studyText(d.target_construct)}</strong>
+                    <span class="badge badge-blue">${studyText(d.empirical_channel)}</span>
+                  </div>
+                  <div style="font-size:13px;font-weight:600;margin-bottom:4px;">${studyText(d.metric_name)}</div>
+                  <div class="scientific-formula">${ResearchMath.render(d.mathematical_formula, escapeHtml)}</div>
+                </div>
+              `
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
     `;
     const btn = $("btn-t0-goto-hag");
     if (btn) btn.addEventListener("click", () => setView("hag"));
   }
 
-  // -------------------- T2 HYPOTHESES, CONFLICTS & ANOMALIES --------------------
+  // -------------------- T2 SIMPLIFIED GRAPH-ANCHORED ISSUES & HYPOTHESES --------------------
   function renderT2Panel(kb) {
+    const issues = kb.t2.issues || [];
+    const v3Hyps = kb.t2.hypotheses || [];
     const conflicts = kb.t2.conflicts || [];
     const hsets = kb.t2.hypothesis_sets || [];
     const anomalies = kb.t2.anomalies || [];
@@ -993,6 +1082,71 @@
 
     const panel = $("kb-panel-t2");
     panel.innerHTML = `
+      <div class="surface-card" style="border-left:4px solid var(--t2);">
+        <div class="card-header-row">
+          <div>
+            <h2 class="card-title">统一研究议题与张力池 (${issues.length})</h2>
+            <p class="card-sub">统一汇聚 PAG 高无知盲区、文献冲突与实证范式异常，实证收敛后自动关闭。</p>
+          </div>
+        </div>
+        ${
+          issues
+            .map(
+              (iss) => `
+            <div class="lit-card" style="margin-bottom:8px;">
+              <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                <div>
+                  <span class="badge ${iss.kind === "ANOMALY" ? "badge-red" : iss.kind === "CONFLICT" ? "badge-amber" : "badge-blue"}">${studyText(iss.kind)}</span>
+                  <strong style="margin-left:6px;">${escapeHtml(iss.title)}</strong>
+                </div>
+                <span class="badge ${iss.status === "RESOLVED" ? "badge-green" : "badge-slate"}">${studyText(iss.status)}</span>
+              </div>
+              <div style="font-size:12.5px;color:var(--ink-secondary);">${escapeHtml(iss.summary)}</div>
+              ${(iss.target_edge_ids || []).length ? `<div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;">锚定 PAG 边：${iss.target_edge_ids.map((eid) => `<code>${escapeHtml(eid)}</code>`).join(" ")}</div>` : ""}
+            </div>
+          `
+            )
+            .join("") || `<div class="empty-hint">暂无活跃研究议题。</div>`
+        }
+      </div>
+
+      ${
+        v3Hyps.length
+          ? `<div class="surface-card">
+              <div class="card-header-row">
+                <div>
+                  <h2 class="card-title">图锚定预注册假说卡 (${v3Hyps.length})</h2>
+                  <p class="card-sub">每条假说对应一次明确的 PAG 局部改写提案 + 公平基线 + SHA-256 锁定证伪契约。</p>
+                </div>
+              </div>
+              ${v3Hyps
+                .slice()
+                .reverse()
+                .map(
+                  (hc) => `
+                <div class="lit-card" style="border-left:3px solid var(--t2);margin-bottom:10px;">
+                  <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                    <div>
+                      <strong>${escapeHtml(hc.title)}</strong>
+                      <span class="badge badge-teal" style="margin-left:6px;">${escapeHtml(hc.proposed_pag_patch?.patch_type || "PAG_PATCH")}</span>
+                    </div>
+                    <div class="row" style="gap:6px;">
+                      <span class="badge ${hc.status === "SUPPORTED" ? "badge-green" : hc.status === "REFUTED" ? "badge-red" : "badge-blue"}">${studyText(hc.status)}</span>
+                      <button class="btn btn-outline btn-sm btn-trace-lineage" data-entity-id="${escapeHtml(hc.hypothesis_id)}">🔍 空间血缘</button>
+                    </div>
+                  </div>
+                  <div style="font-size:12.5px;margin-bottom:4px;">${escapeHtml(hc.mechanism_statement)}</div>
+                  <div style="font-size:12px;color:var(--ink-muted);">
+                    <strong>基线：</strong>${escapeHtml(hc.baseline_ref)} · <strong>证伪判据：</strong>${escapeHtml(hc.falsifiable_criteria)}
+                  </div>
+                </div>
+              `
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+
       ${
         anomalies.length
           ? `<div class="surface-card" style="border-left:4px solid var(--red);background:var(--red-soft);">
@@ -1129,6 +1283,9 @@
     `;
     const btn = $("btn-t2-goto-disc");
     if (btn) btn.addEventListener("click", () => setView("discovery"));
+    panel.querySelectorAll(".btn-trace-lineage").forEach((el) => {
+      el.addEventListener("click", () => openEntityLineage(el.dataset.entityId));
+    });
   }
 
   // -------------------- T3 COLD LITERATURE POOL + HIPPORAG-2 + VAULT --------------------
@@ -1237,8 +1394,10 @@
                         </div>
                       </div>
                       <div class="row" style="gap:5px;">
-                        <span class="badge ${gm.cls}">${gm.text}</span>
-                        <span class="badge badge-slate">ESS ${s.ess_single.toFixed(2)}/2.0</span>
+                        <span class="badge ${s.reading_depth === "FULL_TEXT" ? "badge-green" : "badge-slate"}">${studyText(s.reading_depth || "ABSTRACT_ONLY")}</span>
+                        <span class="badge ${gm.cls}">${studyText(s.source_tier || s.grade)}</span>
+                        <span class="badge badge-slate">ESS ${s.ess_single.toFixed(2)}</span>
+                        <button class="btn btn-outline btn-sm btn-trace-paper" data-entity-id="${escapeHtml(s.source_id)}">🔍 追踪影响</button>
                         ${isConflict ? `<span class="badge badge-red">与本域实证冲突</span>` : ""}
                         ${
                           isBanned
@@ -1247,12 +1406,14 @@
                         }
                       </div>
                     </div>
+                    ${s.problem_summary || s.method_summary ? `<div style="font-size:12px;color:var(--ink-secondary);margin-bottom:4px;">${s.problem_summary ? `<strong>问题：</strong>${escapeHtml(s.problem_summary)} ` : ""}${s.method_summary ? `<strong>机制：</strong>${escapeHtml(s.method_summary)}` : ""}</div>` : ""}
                     ${s.abstract_summary ? `<div style="font-size:12.5px;color:var(--ink-secondary);margin-bottom:6px;">${escapeHtml(s.abstract_summary)}</div>` : ""}
+                    ${(s.limitations || []).length ? `<div style="font-size:11.5px;color:var(--amber);margin-bottom:6px;">局限：${escapeHtml(s.limitations.join("；"))}</div>` : ""}
                     <div>
                       ${(s.triples || [])
                         .map(
                           (t) =>
-                            `<span class="triple-chip">${studyText(t.subject)} · ${studyText(t.predicate)} · ${studyText(t.obj)}${t.quantitative_value !== null && t.quantitative_value !== undefined ? ` (<strong>${t.quantitative_value}</strong>)` : ""}</span>`
+                            `<span class="triple-chip" title="${escapeHtml(t.quote || "")}">${t.evidence_loc ? `[${escapeHtml(t.evidence_loc)}] ` : ""}${studyText(t.statement || `${t.subject} · ${t.predicate} · ${t.obj}`)}${t.quantitative_summary ? ` (<strong>${escapeHtml(t.quantitative_summary)}</strong>)` : t.quantitative_value !== null && t.quantitative_value !== undefined ? ` (<strong>${t.quantitative_value}</strong>)` : ""}</span>`
                         )
                         .join("")}
                     </div>
@@ -1339,6 +1500,9 @@
         state.t3GradeFilter = btn.dataset.grade;
         renderT3Panel(state.kbData);
       });
+    });
+    panel.querySelectorAll(".btn-trace-paper").forEach((btn) => {
+      btn.addEventListener("click", () => openEntityLineage(btn.dataset.entityId));
     });
     panel.querySelectorAll(".btn-ban-source").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -1519,8 +1683,49 @@
           </div>
           <div style="font-size:12px;color:var(--ink-secondary);">
             文献先验：<code>Beta(${edge.alpha_lit.toFixed(2)}, ${edge.beta_lit.toFixed(2)})</code> (w_V=${edge.w_vague})<br/>
-            实证累积统计量：<code>k=${edge.emp_k.toFixed(1)} / n=${edge.emp_n.toFixed(1)}</code>
+            仿真/代理账：<code>k=${(edge.sim_k || 0).toFixed(1)} / n=${(edge.sim_n || 0).toFixed(1)}</code><br/>
+            真实实证账：<code>k=${edge.emp_k.toFixed(1)} / n=${edge.emp_n.toFixed(1)}</code>
           </div>
+          ${edge.recommend_regime_split ? `<div class="badge badge-amber" style="margin-top:6px;">⚡ 数学引擎建议按 Regime 条件分裂</div>` : ""}
+        </div>
+
+        ${
+          (edge.experiment_refs || []).length
+            ? `<div class="inspector-section">
+                <div class="inspector-label">本系统实证依据 (${edge.experiment_refs.length})</div>
+                ${edge.experiment_refs
+                  .map(
+                    (er) => `<div class="lit-card" style="padding:8px;margin-bottom:6px;font-size:12px;">
+                      <strong>${escapeHtml(er.telemetry_id)}</strong> <span class="badge badge-teal">${escapeHtml(er.evidence_scope)}</span>
+                      <div style="color:var(--ink-secondary);margin-top:2px;">${escapeHtml(er.effect_summary)}</div>
+                    </div>`
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
+
+        ${
+          (edge.claim_refs || []).length
+            ? `<div class="inspector-section">
+                <div class="inspector-label">精确原文主张血缘 (${edge.claim_refs.length})</div>
+                ${edge.claim_refs
+                  .map(
+                    (cr) => `<div class="lit-card" style="padding:8px;margin-bottom:6px;font-size:12px;">
+                      <div class="row" style="justify-content:space-between;">
+                        <button class="cite-chip" data-jump-src="${escapeHtml(cr.paper_id)}">📄 ${escapeHtml(sourcesMap[cr.paper_id]?.title?.slice(0, 28) || cr.paper_id)}</button>
+                        ${cr.evidence_loc ? `<span class="badge badge-slate">${escapeHtml(cr.evidence_loc)}</span>` : ""}
+                      </div>
+                      ${cr.quote ? `<div style="color:var(--ink-secondary);margin-top:4px;font-style:italic;">“${escapeHtml(cr.quote)}”</div>` : ""}
+                    </div>`
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
+
+        <div class="inspector-section">
+          <button class="btn btn-outline btn-block btn-sm" id="btn-edge-full-lineage">🔍 展开完整双向空间血缘</button>
         </div>
 
         <div class="inspector-section">
@@ -1557,6 +1762,82 @@
       container.querySelectorAll("[data-jump-src]").forEach((el) => {
         el.addEventListener("click", () => jumpToT3Source(el.dataset.jumpSrc));
       });
+      const lineageBtn = $("btn-edge-full-lineage");
+      if (lineageBtn) {
+        lineageBtn.addEventListener("click", () => openEntityLineage(edge.edge_id));
+      }
+    }
+  }
+
+  async function openEntityLineage(entityId) {
+    if (!state.currentProjectId || !entityId) return;
+    setDrawerTab("inspector", true);
+    const container = $("inspector-content");
+    container.innerHTML = `<div class="empty-hint">正在追踪「${escapeHtml(entityId)}」的双向空间血缘…</div>`;
+    try {
+      const rep = await api(
+        `/api/projects/${encodeURIComponent(state.currentProjectId)}/kb/lineage/${encodeURIComponent(entityId)}`
+      );
+      const renderItems = (items, emptyText) =>
+        (items || [])
+          .map(
+            (it) => `<div class="lit-card" style="padding:8px;margin-bottom:6px;font-size:12px;">
+              <div class="row" style="justify-content:space-between;">
+                <strong>${escapeHtml(it.title)}</strong>
+                <span class="badge badge-slate">${escapeHtml(it.entity_type)}</span>
+              </div>
+              ${it.detail ? `<div style="color:var(--ink-secondary);margin-top:3px;">${escapeHtml(it.detail)}</div>` : ""}
+              ${it.meta?.evidence_loc ? `<div style="font-size:11px;color:var(--ink-muted);margin-top:2px;">原文位置：${escapeHtml(it.meta.evidence_loc)}</div>` : ""}
+            </div>`
+          )
+          .join("") || `<div class="empty-hint" style="padding:4px 0;">${emptyText}</div>`;
+      container.innerHTML = `
+        <div class="inspector-section">
+          <span class="badge badge-teal">双向空间血缘 · ${escapeHtml(rep.entity_type)}</span>
+          <h3 style="margin:6px 0 2px;font-size:16px;">${escapeHtml(rep.title)}</h3>
+          <div class="mono" style="font-size:11px;color:var(--ink-muted);">${escapeHtml(rep.entity_id)}</div>
+        </div>
+        <div class="inspector-section">
+          <div class="inspector-label">⬆ 上游来源依据 (${(rep.upstream || []).length})</div>
+          ${renderItems(rep.upstream, "无更上游记录")}
+        </div>
+        <div class="inspector-section">
+          <div class="inspector-label">⬇ 下游影响与演化 (${(rep.downstream || []).length})</div>
+          ${renderItems(rep.downstream, "暂未触发下游结构或假说")}
+        </div>
+      `;
+    } catch (err) {
+      container.innerHTML = `<div class="empty-hint">血缘追踪失败：${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function openProjectorPreview(stage = "M1_FRAME") {
+    if (!state.currentProjectId) return;
+    setDrawerTab("inspector", true);
+    const container = $("inspector-content");
+    container.innerHTML = `<div class="empty-hint">正在生成 ${escapeHtml(stage)} 阶段上下文投影…</div>`;
+    try {
+      const data = await api(
+        `/api/projects/${encodeURIComponent(state.currentProjectId)}/kb/project?stage=${encodeURIComponent(stage)}`
+      );
+      const stages = ["M1_FRAME", "M2_PROPOSE", "M3_DESIGN", "M5_AUDIT", "M5_REFINE"];
+      container.innerHTML = `
+        <div class="inspector-section">
+          <div class="inspector-label">知识库上下文投影器（Context Projector）</div>
+          <div class="row" style="flex-wrap:wrap;gap:4px;margin:6px 0;">
+            ${stages.map((s) => `<button class="btn ${s === stage ? "btn-primary" : "btn-outline"} btn-sm btn-proj-stage" data-stage="${s}">${s}</button>`).join("")}
+          </div>
+          <div style="font-size:12px;color:var(--ink-muted);">包含视图：${(data.views_included || []).map((v) => `<code>${escapeHtml(v)}</code>`).join(" ")} · 字符数 ${data.char_count}</div>
+        </div>
+        <div class="inspector-section">
+          <pre style="white-space:pre-wrap;font-size:11.5px;background:var(--bg-subtle);padding:10px;border-radius:8px;max-height:520px;overflow:auto;">${escapeHtml(data.rendered_prompt || "")}</pre>
+        </div>
+      `;
+      container.querySelectorAll(".btn-proj-stage").forEach((b) => {
+        b.addEventListener("click", () => openProjectorPreview(b.dataset.stage));
+      });
+    } catch (err) {
+      container.innerHTML = `<div class="empty-hint">投影加载失败：${escapeHtml(err.message)}</div>`;
     }
   }
 
@@ -2495,7 +2776,11 @@
       $("sidebar-scrim").hidden = $("sidebar").classList.contains("hidden-mobile");
     });
 
-    // Graph zoom controls
+    // Graph zoom & context projector controls
+    const projBtn = $("btn-preview-projector");
+    if (projBtn) {
+      projBtn.addEventListener("click", () => openProjectorPreview("M1_FRAME"));
+    }
     $("btn-graph-zoom-in").addEventListener("click", () => {
       state.graphZoom = Math.min(1.6, +(state.graphZoom + 0.15).toFixed(2));
       if (state.kbData) renderT1GraphAndStats(state.kbData);
