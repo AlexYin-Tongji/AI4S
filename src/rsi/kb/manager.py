@@ -7,6 +7,9 @@ from typing import Any, Dict, List, Optional
 
 from rsi.anchor.data_vault import ReadOnlyDataVault
 from rsi.anchor.ledger import ImmutableEventLedger, SnapshotRecord
+from rsi.kb.formal.facade import FormalLayerFacade
+from rsi.kb.hypothesis.facade import HypothesisLayerFacade
+from rsi.kb.info.facade import InformationLayerFacade
 from rsi.kb.lineage import LineageGraphReport, trace_entity_lineage
 from rsi.kb.models import ResearchProgramCharter, T1StateDiff
 from rsi.kb.projector import KnowledgeContextProjector
@@ -14,6 +17,7 @@ from rsi.kb.t0_hardcore import T0HardCoreStore
 from rsi.kb.t1_causal_graph import T1CausalGraphStore, T1GraphState, diff_t1_states
 from rsi.kb.t2_ledger import T2HypothesisLedger
 from rsi.kb.t3_cold_pool import T3ColdPool
+from rsi.kb.world.facade import WorldModelFacade
 from rsi.types import CallerContext, ModuleRole, ResearchParadigm
 
 
@@ -42,6 +46,18 @@ class KnowledgeBase:
             ess_max_single=ess_max_single,
             ess_max_total=ess_max_total,
         )
+        self.info = InformationLayerFacade(
+            project_dir=self.project_dir,
+            db_path=self.db_path,
+            ledger=self.ledger,
+            ess_max_single=ess_max_single,
+            ess_max_total=ess_max_total,
+        )
+        self.world = WorldModelFacade(db_path=self.db_path, ledger=self.ledger, t1_store=self.t1)
+        self.hypothesis = HypothesisLayerFacade(db_path=self.db_path, ledger=self.ledger, t2_ledger=self.t2)
+        self.formal = FormalLayerFacade(
+            project_id=self.project_id, db_path=self.db_path, ledger=self.ledger, t0_store=self.t0
+        )
         self.vault = ReadOnlyDataVault(self.project_dir / "vault")
         self.projector = KnowledgeContextProjector(self)
 
@@ -51,6 +67,8 @@ class KnowledgeBase:
         scope = self.t0.get_scope(ctx)
         eval_anchor = self.t0.get_eval_anchor(ctx)
         charter = self.t0.get_charter(ctx)
+        l1_spec = self.formal.get_spec(ctx)
+        l2_state = self.world.get_state(ctx)
         return {
             "project_id": self.project_id,
             "t0": {
@@ -60,8 +78,12 @@ class KnowledgeBase:
                 "definitions": [d.model_dump(mode="json") for d in self.t0.list_definitions(ctx)],
                 "eval_anchor": eval_anchor.model_dump(mode="json") if eval_anchor else None,
                 "charter_version": charter.version if charter else 0,
+                "l1_formal_spec": l1_spec.model_dump(mode="json") if l1_spec else None,
             },
-            "t1": t1_state.to_dict(),
+            "t1": {
+                **t1_state.to_dict(),
+                "l2_world": l2_state.model_dump(mode="json"),
+            },
             "t2": {
                 "issues": [i.model_dump(mode="json") for i in self.t2.list_issues(ctx)],
                 "hypotheses": [h.model_dump(mode="json") for h in self.t2.list_hypothesis_cards(ctx)],
@@ -69,10 +91,14 @@ class KnowledgeBase:
                 "route_drafts": [r.model_dump(mode="json") for r in self.t2.list_route_drafts(ctx)],
                 "hypothesis_sets": [h.model_dump(mode="json") for h in self.t2.list_hypothesis_sets(ctx)],
                 "anomalies": [a.model_dump(mode="json") for a in self.t2.list_anomalies(ctx)],
+                "l3_questions": [q.model_dump(mode="json") for q in self.hypothesis.list_questions(ctx)],
+                "l3_hypotheses": [h.model_dump(mode="json") for h in self.hypothesis.list_hypotheses(ctx)],
             },
             "t3": {
                 "sources": [s.model_dump(mode="json") for s in self.t3.list_sources(ctx, include_banned=True)],
                 "public_datasets": [d.model_dump(mode="json") for d in self.t3.list_public_datasets(ctx)],
+                "l4_sources": [s.model_dump(mode="json") for s in self.info.list_sources(ctx, include_banned=True)],
+                "l4_topic_nodes": [n.model_dump(mode="json") for n in self.info.list_topic_nodes(ctx)],
             },
             "vault": [e.model_dump(mode="json") for e in self.vault.list_entries(ctx)],
         }

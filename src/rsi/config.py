@@ -47,6 +47,18 @@ class RSISettings(BaseSettings):
     qllm_temperature: float = 0.0
     qllm_timeout_seconds: float = Field(default=90.0, gt=0, allow_inf_nan=False)
 
+    # Optional Dense Embedding API (OpenAI-compatible /v1/embeddings; falls back to local vectors if unset)
+    embedding_api_key: str = ""
+    embedding_base_url: str = ""
+    embedding_model: str = "text-embedding-3-small"
+    embedding_dim: int = Field(default=256, ge=32, le=4096)
+    embedding_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+
+    # L4 Deep Research defaults
+    l4_default_min_rounds: int = Field(default=2, ge=1, le=20)
+    l4_default_max_rounds: int = Field(default=5, ge=1, le=20)
+    l4_max_sources_total: int = Field(default=24, ge=1, le=200)
+
     # External Search Providers
     openalex_email: str = ""
     semantic_scholar_api_key: str = ""
@@ -94,6 +106,9 @@ class RSISettings(BaseSettings):
 
     def effective_search_llm_api_key(self) -> str:
         return self.search_llm_api_key or self._shared_key_for_endpoint(self.search_llm_base_url)
+
+    def effective_embedding_api_key(self) -> str:
+        return self.embedding_api_key or self._shared_key_for_endpoint(self.embedding_base_url)
 
     def _shared_key_for_endpoint(self, endpoint: str) -> str:
         # Only the two official DeepSeek base URL spellings are interchangeable.

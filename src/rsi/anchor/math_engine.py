@@ -19,6 +19,7 @@ from rsi.types import (
     PAGEndpoint,
     ReadingDepth,
     SourceTier,
+    StudyDesign,
     VerdictCode,
 )
 
@@ -572,9 +573,55 @@ SOURCE_TIER_WEIGHTS: Dict[SourceTier, float] = {
 }
 
 READING_DEPTH_WEIGHTS: Dict[ReadingDepth, float] = {
+    ReadingDepth.FULL_TEXT_CHUNKED: 1.00,
     ReadingDepth.FULL_TEXT: 1.00,
+    ReadingDepth.SECTION_SELECTIVE: 0.75,
     ReadingDepth.ABSTRACT_ONLY: 0.35,
 }
+
+STUDY_DESIGN_WEIGHTS: Dict[StudyDesign, float] = {
+    StudyDesign.META_ANALYSIS_SYSTEMATIC_REVIEW: 0.95,
+    StudyDesign.CONTROLLED_EXPERIMENT: 0.85,
+    StudyDesign.QUASI_EXPERIMENTAL: 0.75,
+    StudyDesign.THEORETICAL_FORMAL: 0.75,
+    StudyDesign.OBSERVATIONAL_EMPIRICAL: 0.65,
+    StudyDesign.SIMULATION_COMPUTATIONAL: 0.55,
+    StudyDesign.SURVEY_REVIEW_OPINION: 0.35,
+}
+
+
+def compute_universal_literature_ess(
+    source_tier: SourceTier,
+    study_design: StudyDesign,
+    reading_depth: ReadingDepth,
+    pub_year: int,
+    current_year: int,
+    sample_size: int = 0,
+    domain_match: float = 0.8,
+    tau0: float = 2.0,
+    lambda_time: float = 0.18,
+    ess_max_single: float = 2.0,
+) -> Tuple[float, float, float, float]:
+    """Cross-disciplinary deterministic literature evidence weight (tier × design × depth × recency).
+
+    Returns (combined_quality_weight, depth_weight, gamma_discount, ess_single).
+    """
+    if not (0.0 < domain_match <= 1.0):
+        raise ValueError(f"domain_match must be in (0, 1], got {domain_match}")
+    if sample_size < 0:
+        raise ValueError(f"sample_size must be >= 0, got {sample_size}")
+    if ess_max_single <= 0:
+        raise ValueError(f"ess_max_single must be > 0, got {ess_max_single}")
+
+    tier_w = SOURCE_TIER_WEIGHTS[source_tier]
+    design_w = STUDY_DESIGN_WEIGHTS[study_design]
+    quality_w = 0.45 * tier_w + 0.55 * design_w
+    depth_w = READING_DEPTH_WEIGHTS[reading_depth]
+    delta_t = max(0, current_year - pub_year)
+    gamma = math.exp(-lambda_time * max(0.0, float(delta_t) - tau0)) * domain_match
+    n_boost = min(1.35, 1.0 + 0.05 * math.log2(1.0 + sample_size)) if sample_size > 0 else 1.0
+    ess = min(ess_max_single, quality_w * depth_w * gamma * 1.8 * n_boost)
+    return quality_w, depth_w, gamma, ess
 
 
 def compute_cs_literature_evidence(

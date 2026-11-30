@@ -6,6 +6,7 @@ from rsi.anchor.data_vault import DataVaultEntry, ReadOnlyDataVault
 from rsi.anchor.ledger import ImmutableEventLedger, LedgerVerificationReport, canonical_hash, canonical_json
 from rsi.anchor.math_engine import (
     GRADE_WEIGHTS,
+    STUDY_DESIGN_WEIGHTS,
     MultinomialCausalOpinion,
     RMAPBinaryEdgeState,
     SubjectiveOpinion,
@@ -14,6 +15,7 @@ from rsi.anchor.math_engine import (
     compute_m0_init_ess_cap,
     compute_relative_importance_hdi,
     compute_subgraph_priority,
+    compute_universal_literature_ess,
     dce_choice_set_eig_bits,
     decide_five_state_verdict,
     dirichlet_rmap_update,
@@ -26,6 +28,7 @@ __all__ = [
     "CitationVerifier",
     "DataVaultEntry",
     "GRADE_WEIGHTS",
+    "STUDY_DESIGN_WEIGHTS",
     "ImmutableEventLedger",
     "LedgerVerificationReport",
     "MultinomialCausalOpinion",
@@ -40,6 +43,7 @@ __all__ = [
     "compute_m0_init_ess_cap",
     "compute_relative_importance_hdi",
     "compute_subgraph_priority",
+    "compute_universal_literature_ess",
     "dce_choice_set_eig_bits",
     "decide_five_state_verdict",
     "dirichlet_rmap_update",

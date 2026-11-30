@@ -1,51 +1,44 @@
-# Scientific RSI 科研工作台
+# Scientific RSI · 跨学科四层科研知识库底座（`feat/kb-v3-redesign`）
 
-从研究问题出发，锁定章程，提出竞争假设，比较实验设计，再根据观测或仿真结果给出解释。原始设计见 [整体架构](科研RSI整体架构设计.md) 和 [实现细节](科研RSI架构实现细节.md)。
+本分支专注构建**跨学科通用四层科研知识库**，采用**自底向上 + 方案 B 螺旋共建**架构（`L4 深研究 → L2 因果世界模型 ↔ L3 问题与假设层 → L1 符号与形式化编译器`）：
 
-## 启动
+| 层级 | 模块路径 | 核心职责 | 设计文档 |
+| --- | --- | --- | --- |
+| **L1 符号与形式化层** | `src/rsi/kb/formal/` | 类型化符号表、跨学科 9 维量纲与 AST 齐次性检查、问题元组 $\mathcal{P}=(\mathcal{D},\mathcal{X},\mathcal{Y},\mathcal{C},\mathcal{O})$、跨层校验与版本化双通道编译 | [l1_formalization_layer.md](docs/l1_formalization_layer.md) |
+| **L2 因果世界模型层** | `src/rsi/kb/world/` | 四步跨学科 BFS 变量抽取与消歧、双层因果数学引擎（Meek R1–R3 / Pearl Backdoor & Frontdoor & Collider / Causal BOED / 连续效应量贝叶斯元分析 / 混合 PC / SCM 干预仿真） | [l2_causal_world_model.md](docs/l2_causal_world_model.md) |
+| **L3 假设与问题层** | `src/rsi/kb/hypothesis/` | 文献局限与图谱盲区 6 类科学问题挖掘、类 Co-Scientist 竞争假设生成/语义去重/文献与后门质询/Elo 辩论演化与 SHA-256 预注册 | [l3_hypothesis_layer.md](docs/l3_hypothesis_layer.md) |
+| **L4 信息层** | `src/rsi/kb/info/` | 跨学科多源采集（OpenAlex / arXiv / S2 / Europe PMC / 本地 PDF·MD）、结构感知章节分块、CaMeL 隔离双阶段蒸馏、BM25+Dense+PPR 三路混合检索、RAPTOR 主题树与多轮反思深研究引擎 | [l4_information_layer.md](docs/l4_information_layer.md) |
+| **统一螺旋编排器** | `src/rsi/kb/builder.py` | 一键编排 `L4 → L2 ↔ L3（含 L4 增量追搜与 L2 图谱修补）→ L1 → 冻结 Merkle 快照` | — |
 
-Windows 可双击项目根目录的 `start-rsi.cmd`。也可在项目目录执行以下命令，工作台默认在 `http://127.0.0.1:8080` 打开。首次安装需要 Python 3.11 或更高版本以及 uv。
+## 快速开始
 
-```powershell
+```bash
 uv sync --extra dev
-uv run rsi ui
-```
-
-## 完成一项研究
-
-1. 在设置中配置生成模型、隔离抽取模型和检索来源，保存并测试连接。命令行与网页使用同一套已保存的模型配置。
-2. 新建研究并输入问题，可填写运行工作台这台机器上的绝对目录。新目录或含已有科研资料的普通目录均可使用。需要随课题导入的 CSV 放在该目录的 `inputs/` 下，系统保留原文件并登记一份带指纹的副本。已有 RSI 项目从左侧项目列表进入。M0 检索文献、整理变量与实验通道，生成校准卡供确认。
-3. 进入研究工作台启动内环。可以在运行中查看已完成的阶段，刷新页面或重新打开项目后仍可查看。服务中断或模型调用失败时，记录保存出错阶段和之前的产物。已冻结的 M1 目标、已审查通过的 M2 候选可作为继续执行的起点。
-4. 在候选中查看基线、竞争机理、先验、可证伪预测及审查意见。M2 保留原草案、审查记录与 M1 调节变量，每次启动默认最多修订 10 次。用尽修订次数后，可继续同一研究目标。
-5. 在实验中查看方案、信息增益、成本和排序。运行记录显示实验代码、输入、结果和 M5 解释。M5 遇到证据不足会把已测结果交回设计环节。每次内环可设置 10–50 轮，默认 10 轮。证据达到收敛条件、预算不足或确需复核研究章程时会给出具体原因。
-
-候选初审登记影响核心检验的问题；后续逐项核对修补结果。局部修订保留其他候选的程序与证伪规则，共用实验条件改变时复核相关影响。在研究记录中可以看到已保存的草案数、退修次数以及当前正在执行的步骤。审核中断后，选择“继续审核候选”可从最近一次保存的版本恢复。模型高级设置中的候选审核总时限默认 240 秒，覆盖整次审核及格式修复。
-
-## 数据与实验
-
-| 执行通道 | 当前可用输入与产出 |
-| --- | --- |
-| 计算实验 | Agent 可以为研究问题编写多文件 Python 数值程序或状态更新方程，指定基线、干预条件、指标、重复种子和已挂载数据列。执行器支持受限的数值 Python。多文件实验可用自定义函数、条件、循环、数值列表和项目内辅助模块。在运行目录按 README 重算结果。 |
-| 模型预测比较 | 专门检查预注册模型的可区分性时，按同一设计矩阵运行各模型。仿真与计算实验的结论限于所执行的模型和条件。 |
-| 查找公开数据 | 研究需要观测且章程允许时，Agent 在 Zenodo、Harvard Dataverse 查找原始 CSV，核对来源、开放许可、字段和适用范围，下载后保存记录链接、列映射和文件指纹。检索无匹配或目录不可达，会在记录中说明。 |
-| 已有观测数据 | 计算程序可读取签名 CSV 中指定的数值列。离散选择的留出检验另有专用执行器：一行一个备选项，至少 40 个选择任务，任务内备选项数一致且仅一项被选中。提供 `choice_set_id`、`chosen` 和数值属性列。重复受访者应提供 `respondent_id` 以便独立划分留出集。 |
-| 问卷采集 | 尚未接入外部问卷发放服务，可将实际回收的选择数据上传后执行观测验证。 |
-
-项目目录内的 `kb.sqlite3` 保存章程、图谱、预注册及审计记录。`models/` 保存候选模型，`vault/` 保存数据，`experiments/` 按协议和执行批次保存源码、输入与产物，工作台运行记录在 `runs/`。原有课题继续使用原目录。M6 外环探索默认最多 5 轮，可设置更高上限。每轮等待与基线及候选版本匹配的独立双集评测，应用报告后继续。
-
-探针可表示两种样本空间。比较同一选择集中的互斥选项时，各选项概率之和为 1。估计不同市场条件下的合作概率时，使用 `conditional_binary`，每行情境分别输出合作概率，保留各自对应的未合作概率。既有预注册沿用签署时的定义。
-
-## 命令行与验证
-
-```powershell
-uv run rsi m0 start "驾驶员反应时间的离散度如何影响交通流稳定性？" --workspace "D:\Research\TrafficWaves" --non-interactive
-uv run rsi m0 review <project_id>
-uv run rsi loop run <project_id> --max-iter 10
-uv run rsi loop run <project_id> --objective <objective_id> --max-iter 10
-uv run rsi kb inspect <project_id>
-uv run rsi m6 campaign --max-epochs 5
-uv run rsi m6 advance <campaign_id> --evidence benchmark.json
+cp .env.example .env  # 填写 P-LLM / Q-LLM 及可选 Embedding API 配置
 uv run pytest -q
 ```
 
-未指定目录时，研究文件位于 `data/projects/<project_id>/`。模型配置与跨项目索引位于 `data/`。回归测试在独立数据目录中运行。
+## 命令行工具
+
+```bash
+# 一键运行四层自底向上螺旋构建
+uv run rsi kb build "你的跨学科研究课题" --project my_study --max-rounds 4
+
+# 查看四层知识库总览与不可变账本完整性
+uv run rsi kb inspect my_study
+
+# L4 信息层独立操作（深研究 / 三路混合检索 / 查看主题树）
+uv run rsi info research "研究课题" --project my_study --local ./papers/
+uv run rsi info query my_study "查询关键词" --mode chunks --section RESULTS --section LIMITATIONS
+uv run rsi info inspect my_study
+
+# L2 因果世界模型查看与 Pearl 因果识别
+uv run rsi world inspect my_study
+uv run rsi world identify my_study <treatment_node_id> <outcome_node_id>
+
+# L3 科学问题与 Elo 假设查看
+uv run rsi hyp inspect my_study
+
+# L1 形式化问题规范查看与跨层编译器校核
+uv run rsi formal inspect my_study
+```

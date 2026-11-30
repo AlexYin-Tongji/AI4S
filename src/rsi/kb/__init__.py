@@ -1,7 +1,12 @@
 """Four-Tier V3 CS Knowledge Base exports."""
 
+from rsi.kb.builder import FourTierBuildReport, FourTierKBBuilder, SpiralBuildConfig
+from rsi.kb.formal import FormalLayerFacade
+from rsi.kb.hypothesis import HypothesisLayerFacade
+from rsi.kb.info import InformationLayerFacade
 from rsi.kb.lineage import LineageGraphReport, LineageNode, trace_entity_lineage
 from rsi.kb.manager import KnowledgeBase
+from rsi.kb.world import WorldModelFacade
 from rsi.kb.models import (
     ACEOperation,
     ACEOperationType,
@@ -54,10 +59,15 @@ __all__ = [
     "EvidenceClaimTriple",
     "ExperimentRef",
     "FalsifiablePrediction",
+    "FormalLayerFacade",
+    "FourTierBuildReport",
+    "FourTierKBBuilder",
     "HardCoreAxiom",
     "HypothesisCard",
+    "HypothesisLayerFacade",
     "HypothesisSet",
     "ImmutableHardCoreError",
+    "InformationLayerFacade",
     "KnowledgeBase",
     "KnowledgeContextProjector",
     "LineageGraphReport",
@@ -74,6 +84,7 @@ __all__ = [
     "ResearchIssue",
     "ResearchProgramCharter",
     "ResearchScope",
+    "SpiralBuildConfig",
     "T0HardCoreStore",
     "T1CausalGraphStore",
     "T1GraphState",
@@ -82,6 +93,7 @@ __all__ = [
     "T3ColdPool",
     "T3RecallResult",
     "VariableNode",
+    "WorldModelFacade",
     "compile_charter_prompt_block",
     "diff_t1_states",
     "trace_entity_lineage",
