@@ -14,6 +14,7 @@ import httpx
 
 from rsi.anchor.ledger import canonical_hash
 from rsi.kb.info.models import DocumentChunk, RawSearchHit
+from rsi.kb.info.pdf_parser import PDFParserBackend, parse_pdf_bytes_to_markdown
 from rsi.types import ReadingDepth, SectionRole
 
 _SECTION_PATTERNS: List[Tuple[SectionRole, Tuple[str, ...]]] = [
@@ -125,38 +126,56 @@ _PDF_HEADING_RE = re.compile(
 )
 
 
-def extract_pdf_bytes_to_markdown(pdf_bytes: bytes, max_chars: int = 120_000) -> str:
-    """Extract readable section-annotated Markdown from PDF bytes via pypdf."""
-    from pypdf import PdfReader
+def extract_pdf_bytes_to_markdown(
+    pdf_bytes: bytes,
+    max_chars: int = 120_000,
+    backend: PDFParserBackend = "auto",
+) -> str:
+    """Extract layout-aware structured Markdown from PDF bytes (PyMuPDF4LLM / Docling / Marker / pypdf)."""
+    return parse_pdf_bytes_to_markdown(pdf_bytes, max_chars=max_chars, backend=backend).markdown
 
+
+def parse_elsevier_xml_to_markdown(xml_text: str, max_chars: int = 120_000) -> str:
+    """Convert Elsevier ScienceDirect TDM full-text XML into heading-structured Markdown."""
     try:
-        reader = PdfReader(io.BytesIO(pdf_bytes))
-    except Exception:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
         return ""
 
-    lines: List[str] = []
-    total_chars = 0
-    for page in reader.pages:
-        try:
-            page_text = page.extract_text() or ""
-        except Exception:
-            continue
-        for raw_ln in page_text.splitlines():
-            ln = re.sub(r"[ \t]+", " ", raw_ln).strip()
-            if not ln:
-                if lines and lines[-1] != "":
-                    lines.append("")
-                continue
-            if _PDF_HEADING_RE.match(ln) and len(ln) <= 95:
-                lines.append(f"\n## {ln}\n")
-            else:
-                lines.append(ln)
-            total_chars += len(ln) + 1
-            if total_chars >= max_chars:
-                break
-        if total_chars >= max_chars:
-            break
-    return "\n".join(lines)[:max_chars].strip()
+    blocks: List[str] = []
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1].lower()
+        if tag in ("title", "section-title"):
+            txt = " ".join(t.strip() for t in elem.itertext() if t and t.strip())
+            if txt:
+                blocks.append(f"## {txt}")
+        elif tag in ("para", "simple-para", "abstract-sec"):
+            txt = " ".join(t.strip() for t in elem.itertext() if t and t.strip())
+            if txt and len(txt) >= 20:
+                blocks.append(txt)
+    return "\n\n".join(blocks)[:max_chars].strip()
+
+
+_PAYWALL_OR_BOT_MARKERS = (
+    "verify you are human",
+    "just a moment...",
+    "enable javascript and cookies",
+    "access denied",
+    "purchase pdf",
+    "get access",
+    "institutional sign in",
+    "subscribe to read",
+)
+
+
+def _looks_like_real_article_markdown(md: str, is_html: bool = False) -> bool:
+    if len(md) < 800:
+        return False
+    if is_html:
+        low = md[:2000].lower()
+        if any(m in low for m in _PAYWALL_OR_BOT_MARKERS) and len(md) < 4000:
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -165,10 +184,13 @@ class FetchedDocument:
     reading_depth: ReadingDepth
     origin: str
     content_hash: str
+    original_bytes: Optional[bytes] = None
+    original_ext: str = ""
+    original_mime: str = ""
 
 
 class DocumentFetcher:
-    """Downloads or loads full-text scientific documents with strict byte/timeout bounds."""
+    """Downloads or loads full-text scientific documents with multi-source OA & authorized TDM waterfall."""
 
     def __init__(
         self,
@@ -176,27 +198,275 @@ class DocumentFetcher:
         timeout_seconds: float = 15.0,
         max_bytes: int = 8_000_000,
         max_chars: int = 120_000,
+        unpaywall_email: str = "",
+        core_api_key: str = "",
+        elsevier_api_key: str = "",
+        elsevier_insttoken: str = "",
+        springer_api_key: str = "",
+        pdf_backend: PDFParserBackend = "auto",
     ) -> None:
         self.online = online
         self.timeout_seconds = timeout_seconds
         self.max_bytes = max_bytes
         self.max_chars = max_chars
+        self.unpaywall_email = unpaywall_email.strip()
+        self.core_api_key = core_api_key.strip()
+        self.elsevier_api_key = elsevier_api_key.strip()
+        self.elsevier_insttoken = elsevier_insttoken.strip()
+        self.springer_api_key = springer_api_key.strip()
+        self.pdf_backend: PDFParserBackend = pdf_backend
+
+    @classmethod
+    def from_settings(cls, settings: "RSISettings", online: Optional[bool] = None) -> "DocumentFetcher":  # type: ignore[name-defined]
+        raw_backend = (settings.pdf_parser_backend or "auto").strip().lower()
+        backend: PDFParserBackend = (
+            raw_backend if raw_backend in ("auto", "pymupdf4llm", "docling", "marker", "pypdf") else "auto"  # type: ignore[assignment]
+        )
+        return cls(
+            online=settings.online_citation_verify if online is None else online,
+            unpaywall_email=settings.unpaywall_email or settings.openalex_email,
+            core_api_key=settings.core_api_key,
+            elsevier_api_key=settings.elsevier_api_key,
+            elsevier_insttoken=settings.elsevier_insttoken,
+            springer_api_key=settings.springer_api_key,
+            pdf_backend=backend,
+        )
+
+    async def _fetch_url_as_doc(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        origin_prefix: str = "oa",
+    ) -> Optional[FetchedDocument]:
+        try:
+            resp = await client.get(url)
+            if resp.status_code != 200:
+                return None
+            ctype = (resp.headers.get("content-type") or "").lower()
+            payload = resp.content[: self.max_bytes]
+            if not payload:
+                return None
+            is_actual_pdf = payload.lstrip()[:4] == b"%PDF"
+            if is_actual_pdf or ("pdf" in ctype and not payload.lstrip()[:16].lower().startswith((b"<!doctype", b"<html"))):
+                md = extract_pdf_bytes_to_markdown(payload, max_chars=self.max_chars, backend=self.pdf_backend)
+                if _looks_like_real_article_markdown(md, is_html=False):
+                    return FetchedDocument(
+                        raw_markdown=md,
+                        reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
+                        origin=f"{origin_prefix}_pdf",
+                        content_hash=canonical_hash(md),
+                        original_bytes=payload,
+                        original_ext=".pdf",
+                        original_mime="application/pdf",
+                    )
+            elif "xml" in ctype:
+                xml_txt = payload.decode("utf-8", errors="ignore")
+                md = parse_europepmc_xml_to_markdown(xml_txt, max_chars=self.max_chars)
+                if not _looks_like_real_article_markdown(md, is_html=False):
+                    md = parse_elsevier_xml_to_markdown(xml_txt, max_chars=self.max_chars)
+                if _looks_like_real_article_markdown(md, is_html=False):
+                    return FetchedDocument(
+                        raw_markdown=md,
+                        reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
+                        origin=f"{origin_prefix}_xml",
+                        content_hash=canonical_hash(md),
+                        original_bytes=payload,
+                        original_ext=".xml",
+                        original_mime="application/xml",
+                    )
+            elif "html" in ctype or "text" in ctype:
+                md = strip_html_to_markdown(payload.decode("utf-8", errors="ignore"), max_chars=self.max_chars)
+                if _looks_like_real_article_markdown(md, is_html=True):
+                    return FetchedDocument(
+                        raw_markdown=md,
+                        reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
+                        origin=f"{origin_prefix}_html",
+                        content_hash=canonical_hash(md),
+                        original_bytes=payload,
+                        original_ext=".html",
+                        original_mime="text/html",
+                    )
+        except httpx.HTTPError:
+            return None
+        return None
+
+    async def _fetch_europepmc_xml(self, client: httpx.AsyncClient, pmcid: str) -> Optional[FetchedDocument]:
+        clean_pmc = pmcid.strip().upper()
+        if not clean_pmc.startswith("PMC"):
+            clean_pmc = f"PMC{clean_pmc}"
+        try:
+            resp = await client.get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{clean_pmc}/fullTextXML")
+            if resp.status_code == 200:
+                payload = resp.content[: self.max_bytes]
+                md = parse_europepmc_xml_to_markdown(payload.decode("utf-8", errors="ignore"), max_chars=self.max_chars)
+                if _looks_like_real_article_markdown(md, is_html=False):
+                    return FetchedDocument(
+                        raw_markdown=md,
+                        reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
+                        origin="europepmc_xml",
+                        content_hash=canonical_hash(md),
+                        original_bytes=payload,
+                        original_ext=".xml",
+                        original_mime="application/xml",
+                    )
+        except httpx.HTTPError:
+            return None
+        return None
+
+    async def _resolve_doi_legal_fulltext(
+        self,
+        client: httpx.AsyncClient,
+        doi: str,
+        tried_urls: set[str],
+    ) -> Optional[FetchedDocument]:
+        clean_doi = doi.strip().removeprefix("https://doi.org/").removeprefix("http://doi.org/")
+        if not clean_doi:
+            return None
+
+        # A. Free Europe PMC DOI -> PMCID XML lookup (covers thousands of OA journals across disciplines)
+        try:
+            epmc = await client.get(
+                "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+                params={"query": f'DOI:"{clean_doi}"', "format": "json", "resultType": "lite", "pageSize": 1},
+            )
+            if epmc.status_code == 200:
+                rows = (epmc.json().get("resultList") or {}).get("result") or []
+                if rows and rows[0].get("pmcid"):
+                    doc = await self._fetch_europepmc_xml(client, str(rows[0]["pmcid"]))
+                    if doc is not None:
+                        return doc
+        except httpx.HTTPError:
+            pass
+
+        # B. Free Unpaywall legal OA lookup (prioritizing repository PDFs over publisher pages)
+        email = self.unpaywall_email or "scientific-rsi@example.org"
+        try:
+            ur = await client.get(f"https://api.unpaywall.org/v2/{clean_doi}", params={"email": email})
+            if ur.status_code == 200:
+                data = ur.json()
+                locs = data.get("oa_locations") or []
+                repo_pdfs = [loc.get("url_for_pdf") for loc in locs if loc.get("host_type") == "repository" and loc.get("url_for_pdf")]
+                pub_pdfs = [loc.get("url_for_pdf") for loc in locs if loc.get("host_type") != "repository" and loc.get("url_for_pdf")]
+                landings = [loc.get("url_for_landing_page") for loc in locs if loc.get("url_for_landing_page")]
+                for u in [*repo_pdfs, *pub_pdfs, *landings]:
+                    if not u or u in tried_urls:
+                        continue
+                    tried_urls.add(u)
+                    doc = await self._fetch_url_as_doc(client, u, origin_prefix="unpaywall")
+                    if doc is not None:
+                        return doc
+        except httpx.HTTPError:
+            pass
+
+        # C. Optional free CORE API lookup (open-access repositories)
+        if self.core_api_key:
+            try:
+                cr = await client.get(
+                    "https://api.core.ac.uk/v3/search/works/",
+                    params={"q": f'doi:"{clean_doi}"', "limit": 1},
+                    headers={"Authorization": f"Bearer {self.core_api_key}"},
+                )
+                if cr.status_code == 200:
+                    results = cr.json().get("results") or []
+                    if results:
+                        item = results[0]
+                        dl = item.get("downloadUrl")
+                        if dl and dl not in tried_urls:
+                            tried_urls.add(dl)
+                            doc = await self._fetch_url_as_doc(client, dl, origin_prefix="core")
+                            if doc is not None:
+                                return doc
+                        ft = (item.get("fullText") or "").strip()
+                        if len(ft) >= 800:
+                            md = ft[: self.max_chars]
+                            return FetchedDocument(
+                                raw_markdown=md,
+                                reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
+                                origin="core_fulltext",
+                                content_hash=canonical_hash(md),
+                                original_bytes=md.encode("utf-8"),
+                                original_ext=".txt",
+                                original_mime="text/plain",
+                            )
+            except httpx.HTTPError:
+                pass
+
+        # D. Optional authorized Elsevier ScienceDirect TDM API (user's API key + optional InstToken)
+        if self.elsevier_api_key and clean_doi.startswith("10.1016/"):
+            headers = {"X-ELS-APIKey": self.elsevier_api_key, "Accept": "application/xml"}
+            if self.elsevier_insttoken:
+                headers["X-ELS-Insttoken"] = self.elsevier_insttoken
+            try:
+                er = await client.get(
+                    f"https://api.elsevier.com/content/article/doi/{clean_doi}",
+                    headers=headers,
+                )
+                if er.status_code == 200:
+                    payload = er.content[: self.max_bytes]
+                    md = parse_elsevier_xml_to_markdown(payload.decode("utf-8", errors="ignore"), max_chars=self.max_chars)
+                    if _looks_like_real_article_markdown(md, is_html=False):
+                        return FetchedDocument(
+                            raw_markdown=md,
+                            reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
+                            origin="elsevier_tdm_xml",
+                            content_hash=canonical_hash(md),
+                            original_bytes=payload,
+                            original_ext=".xml",
+                            original_mime="application/xml",
+                        )
+            except httpx.HTTPError:
+                pass
+
+        # E. Optional authorized Springer Nature OpenAccess / TDM API
+        if self.springer_api_key and clean_doi.startswith(("10.1007/", "10.1038/", "10.1186/")):
+            try:
+                sr = await client.get(
+                    "https://api.springernature.com/openaccess/jats",
+                    params={"q": f"doi:{clean_doi}", "api_key": self.springer_api_key},
+                )
+                if sr.status_code == 200:
+                    payload = sr.content[: self.max_bytes]
+                    md = parse_europepmc_xml_to_markdown(payload.decode("utf-8", errors="ignore"), max_chars=self.max_chars)
+                    if _looks_like_real_article_markdown(md, is_html=False):
+                        return FetchedDocument(
+                            raw_markdown=md,
+                            reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
+                            origin="springer_oa_jats",
+                            content_hash=canonical_hash(md),
+                            original_bytes=payload,
+                            original_ext=".xml",
+                            original_mime="application/xml",
+                        )
+            except httpx.HTTPError:
+                pass
+
+        return None
 
     async def fetch(self, hit: RawSearchHit, fetch_full_text: bool = True) -> FetchedDocument:
         # 1. Local file path
         if hit.local_path:
             p = Path(hit.local_path)
             if p.is_file():
-                if p.suffix.lower() == ".pdf":
-                    md = extract_pdf_bytes_to_markdown(p.read_bytes()[: self.max_bytes], max_chars=self.max_chars)
+                suffix = p.suffix.lower()
+                raw_bytes = p.read_bytes()[: self.max_bytes]
+                if suffix == ".pdf":
+                    md = extract_pdf_bytes_to_markdown(raw_bytes, max_chars=self.max_chars, backend=self.pdf_backend)
+                    mime = "application/pdf"
+                elif suffix in (".html", ".htm"):
+                    md = strip_html_to_markdown(raw_bytes.decode("utf-8", errors="ignore"), max_chars=self.max_chars)
+                    mime = "text/html"
                 else:
-                    md = p.read_text(encoding="utf-8", errors="ignore")[: self.max_chars]
-                if len(md.strip()) >= 40:
+                    md = raw_bytes.decode("utf-8", errors="ignore")[: self.max_chars]
+                    mime = "text/markdown" if suffix in (".md", ".markdown") else "text/plain"
+                if len(md.strip()) >= 10:
                     return FetchedDocument(
                         raw_markdown=md,
                         reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
                         origin="local_file",
                         content_hash=canonical_hash(md),
+                        original_bytes=raw_bytes,
+                        original_ext=suffix or ".txt",
+                        original_mime=mime,
                     )
 
         # 2. Pre-populated full text (e.g. MockCorpusConnector or pre-fetched cache)
@@ -218,73 +488,59 @@ class DocumentFetcher:
                 content_hash=canonical_hash(fallback),
             )
 
-        # 3. Online full-text waterfall: arXiv HTML -> Europe PMC XML -> OA PDF/HTML
+        # 3. Online multi-source waterfall:
+        #    arXiv HTML -> arXiv PDF -> Europe PMC XML -> Candidate/OA URLs -> DOI OA/TDM lookup
+        tried_urls: set[str] = set()
         async with httpx.AsyncClient(
             timeout=self.timeout_seconds,
             follow_redirects=True,
-            headers={"User-Agent": "Scientific-RSI-L4/3.0"},
+            headers={
+                "User-Agent": "Scientific-RSI-L4/3.0 (mailto:scientific-rsi@example.org)",
+                "Accept": "application/pdf,application/xml,text/html;q=0.9,*/*;q=0.8",
+            },
         ) as client:
             if hit.arxiv_id:
                 clean_id = hit.arxiv_id.strip().removeprefix("arXiv:").removeprefix("arxiv:")
-                try:
-                    resp = await client.get(f"https://arxiv.org/html/{clean_id}")
-                    if resp.status_code == 200 and "html" in (resp.headers.get("content-type") or "").lower():
-                        md = strip_html_to_markdown(
-                            resp.content[: self.max_bytes].decode("utf-8", errors="ignore"),
-                            max_chars=self.max_chars,
-                        )
-                        if len(md) >= 800:
-                            return FetchedDocument(
-                                raw_markdown=md,
-                                reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
-                                origin="arxiv_html",
-                                content_hash=canonical_hash(md),
-                            )
-                except httpx.HTTPError:
-                    pass
+                html_u = f"https://arxiv.org/html/{clean_id}"
+                tried_urls.add(html_u)
+                doc = await self._fetch_url_as_doc(client, html_u, origin_prefix="arxiv")
+                if doc is not None:
+                    return doc
+                pdf_u = f"https://arxiv.org/pdf/{clean_id}.pdf"
+                tried_urls.add(pdf_u)
+                doc = await self._fetch_url_as_doc(client, pdf_u, origin_prefix="arxiv")
+                if doc is not None:
+                    return doc
 
             if hit.pmcid:
-                pmcid = hit.pmcid.strip().upper()
-                try:
-                    resp = await client.get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML")
-                    if resp.status_code == 200:
-                        md = parse_europepmc_xml_to_markdown(
-                            resp.content[: self.max_bytes].decode("utf-8", errors="ignore"),
-                            max_chars=self.max_chars,
-                        )
-                        if len(md) >= 800:
-                            return FetchedDocument(
-                                raw_markdown=md,
-                                reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
-                                origin="europepmc_xml",
-                                content_hash=canonical_hash(md),
-                            )
-                except httpx.HTTPError:
-                    pass
+                doc = await self._fetch_europepmc_xml(client, hit.pmcid)
+                if doc is not None:
+                    return doc
 
-            if hit.oa_pdf_url:
-                try:
-                    resp = await client.get(hit.oa_pdf_url)
-                    if resp.status_code == 200:
-                        ctype = (resp.headers.get("content-type") or "").lower()
-                        payload = resp.content[: self.max_bytes]
-                        if "pdf" in ctype or hit.oa_pdf_url.lower().endswith(".pdf"):
-                            md = extract_pdf_bytes_to_markdown(payload, max_chars=self.max_chars)
-                            origin = "oa_pdf"
-                        elif "html" in ctype or "text" in ctype:
-                            md = strip_html_to_markdown(payload.decode("utf-8", errors="ignore"), max_chars=self.max_chars)
-                            origin = "oa_html"
-                        else:
-                            md, origin = "", ""
-                        if len(md) >= 800:
-                            return FetchedDocument(
-                                raw_markdown=md,
-                                reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
-                                origin=origin,
-                                content_hash=canonical_hash(md),
-                            )
-                except httpx.HTTPError:
-                    pass
+            # Try all candidate URLs + oa_pdf_url + open landing URL
+            url_queue: List[str] = []
+            for u in [*hit.candidate_urls, hit.oa_pdf_url, hit.url]:
+                if not u:
+                    continue
+                cu = u.strip().split("#", 1)[0].strip()
+                if not cu.startswith(("http://", "https://")) or cu in tried_urls or cu in url_queue:
+                    continue
+                # Skip OpenAlex API entity URLs (not article pages)
+                if cu.startswith("https://openalex.org/W"):
+                    continue
+                url_queue.append(cu)
+
+            for u in url_queue[:5]:
+                tried_urls.add(u)
+                doc = await self._fetch_url_as_doc(client, u, origin_prefix="oa")
+                if doc is not None:
+                    return doc
+
+            # DOI-based free OA + optional authorized publisher TDM resolution
+            if hit.doi:
+                doc = await self._resolve_doi_legal_fulltext(client, hit.doi, tried_urls)
+                if doc is not None:
+                    return doc
 
         fallback = f"# Abstract\n\n{hit.raw_text}".strip()
         return FetchedDocument(

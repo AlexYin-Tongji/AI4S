@@ -6,8 +6,15 @@ from rsi.kb.info.chunker import (
     StructureAwareChunker,
     classify_section_role,
     extract_pdf_bytes_to_markdown,
+    parse_elsevier_xml_to_markdown,
     parse_europepmc_xml_to_markdown,
     strip_html_to_markdown,
+)
+from rsi.kb.info.pdf_parser import (
+    PDFParseResult,
+    PDFParserBackend,
+    detect_available_pdf_backends,
+    parse_pdf_bytes_to_markdown,
 )
 from rsi.kb.info.connectors import (
     ArxivConnector,
@@ -32,6 +39,16 @@ from rsi.kb.info.embeddings import (
     build_embedding_provider,
 )
 from rsi.kb.info.facade import InformationLayerFacade
+from rsi.kb.info.local_ingestor import (
+    LOCAL_DATASET_EXTENSIONS,
+    LOCAL_DOCUMENT_EXTENSIONS,
+    IngestedLocalDataset,
+    LocalDirectoryIngestor,
+    LocalDirectoryManifest,
+    LocalIngestReport,
+    build_dataset_profile_markdown,
+    scan_local_paths,
+)
 from rsi.kb.info.models import (
     AtomicClaim,
     ChunkRecallResult,
@@ -95,15 +112,23 @@ __all__ = [
     "InfoSource",
     "InformationLayerFacade",
     "InformationStore",
+    "IngestedLocalDataset",
     "InitialFacetDecomposition",
     "KnowledgeGap",
     "LLMNativeSearchConnector",
+    "LOCAL_DATASET_EXTENSIONS",
+    "LOCAL_DOCUMENT_EXTENSIONS",
     "LocalCorpusConnector",
+    "LocalDirectoryIngestor",
+    "LocalDirectoryManifest",
     "LocalHashedNGramEmbeddingProvider",
+    "LocalIngestReport",
     "MockCorpusConnector",
     "MultiSourceRouter",
     "OpenAICompatibleEmbeddingProvider",
     "OpenAlexConnector",
+    "PDFParseResult",
+    "PDFParserBackend",
     "PlannedDeepRead",
     "PlannedQuery",
     "PlannedSnowball",
@@ -124,9 +149,14 @@ __all__ = [
     "TopicTreeBuilder",
     "TopicTreeNode",
     "TriageVerdict",
+    "build_dataset_profile_markdown",
     "build_embedding_provider",
     "classify_section_role",
+    "detect_available_pdf_backends",
     "extract_pdf_bytes_to_markdown",
+    "parse_elsevier_xml_to_markdown",
     "parse_europepmc_xml_to_markdown",
+    "parse_pdf_bytes_to_markdown",
+    "scan_local_paths",
     "strip_html_to_markdown",
 ]

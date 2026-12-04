@@ -1,0 +1,15 @@
+[Unit]
+Description=Scientific RSI Knowledge Exploration Web UI
+After=network-online.target ollama.service
+Wants=network-online.target ollama.service
+
+[Service]
+Type=simple
+# .env is resolved relative to CWD, so the working directory must be the repo root.
+WorkingDirectory=%h/src/AI4S
+ExecStart=%h/src/AI4S/.venv/bin/rsi ui --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from rsi.anchor.data_vault import ReadOnlyDataVault
 from rsi.anchor.ledger import ImmutableEventLedger, SnapshotRecord
 from rsi.kb.formal.facade import FormalLayerFacade
 from rsi.kb.hypothesis.facade import HypothesisLayerFacade
 from rsi.kb.info.facade import InformationLayerFacade
+from rsi.kb.info.local_ingestor import LocalIngestReport
 from rsi.kb.lineage import LineageGraphReport, trace_entity_lineage
 from rsi.kb.models import ResearchProgramCharter, T1StateDiff
 from rsi.kb.projector import KnowledgeContextProjector
@@ -18,6 +19,7 @@ from rsi.kb.t1_causal_graph import T1CausalGraphStore, T1GraphState, diff_t1_sta
 from rsi.kb.t2_ledger import T2HypothesisLedger
 from rsi.kb.t3_cold_pool import T3ColdPool
 from rsi.kb.world.facade import WorldModelFacade
+from rsi.llm.gateway import LLMGateway
 from rsi.types import CallerContext, ModuleRole, ResearchParadigm
 
 
@@ -46,20 +48,43 @@ class KnowledgeBase:
             ess_max_single=ess_max_single,
             ess_max_total=ess_max_total,
         )
+        self.vault = ReadOnlyDataVault(self.project_dir / "vault")
         self.info = InformationLayerFacade(
             project_dir=self.project_dir,
             db_path=self.db_path,
             ledger=self.ledger,
             ess_max_single=ess_max_single,
             ess_max_total=ess_max_total,
+            vault=self.vault,
         )
         self.world = WorldModelFacade(db_path=self.db_path, ledger=self.ledger, t1_store=self.t1)
         self.hypothesis = HypothesisLayerFacade(db_path=self.db_path, ledger=self.ledger, t2_ledger=self.t2)
         self.formal = FormalLayerFacade(
             project_id=self.project_id, db_path=self.db_path, ledger=self.ledger, t0_store=self.t0
         )
-        self.vault = ReadOnlyDataVault(self.project_dir / "vault")
         self.projector = KnowledgeContextProjector(self)
+
+    async def ingest_local_directory(
+        self,
+        ctx: CallerContext,
+        paths: Sequence[Path],
+        llm: LLMGateway,
+        topic: str = "",
+        rebuild_topic_tree: bool = True,
+        current_year: Optional[int] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> LocalIngestReport:
+        """Directly ingest all user-curated literature & datasets from local paths into SQLite + Vault."""
+        return await self.info.ingest_local_directory(
+            ctx=ctx,
+            paths=paths,
+            llm=llm,
+            topic=topic,
+            vault=self.vault,
+            rebuild_topic_tree=rebuild_topic_tree,
+            current_year=current_year,
+            on_progress=on_progress,
+        )
 
     def export_state_dict(self, ctx: CallerContext) -> Dict[str, Any]:
         """Serialize complete T0-T3 + DataVault snapshot for deterministic Merkle hashing."""

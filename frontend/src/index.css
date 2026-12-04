@@ -1,0 +1,160 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+:root,
+[data-theme="light"] {
+  --bg-canvas: #f4f6fa;
+  --bg-canvas-gradient: radial-gradient(circle at 12% 8%, rgba(29, 78, 216, 0.055), transparent 36%),
+    radial-gradient(circle at 88% 12%, rgba(91, 63, 217, 0.055), transparent 38%),
+    radial-gradient(circle at 50% 96%, rgba(15, 118, 110, 0.05), transparent 40%),
+    #f4f6fa;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: rgba(255, 255, 255, 0.88);
+  --bg-subtle: #edf1f7;
+  --bg-hover: #e7edf6;
+  --border-subtle: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --text-primary: #141d2e;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --shadow-card: 0 4px 20px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-float: 0 14px 36px rgba(15, 23, 42, 0.09), 0 2px 6px rgba(15, 23, 42, 0.05);
+
+  /* Four-Tier Jewel Accents */
+  --tier-charter: #b45309;
+  --tier-charter-soft: #fef5e7;
+  --tier-charter-border: #f5d08a;
+
+  --tier-hypothesis: #5b3fd9;
+  --tier-hypothesis-soft: #f2eeff;
+  --tier-hypothesis-border: #cfc2fc;
+
+  --tier-causal: #0f766e;
+  --tier-causal-soft: #e6fbf7;
+  --tier-causal-border: #99e6d8;
+
+  --tier-evidence: #1d4ed8;
+  --tier-evidence-soft: #ebf3ff;
+  --tier-evidence-border: #b8d3fe;
+
+  --accent-rose: #c81e4a;
+  --accent-rose-soft: #fff0f4;
+  --accent-rose-border: #f9b8c8;
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #090f1d;
+  --bg-canvas-gradient: radial-gradient(circle at 18% 10%, rgba(56, 189, 248, 0.11), transparent 40%),
+    radial-gradient(circle at 82% 14%, rgba(139, 92, 246, 0.12), transparent 42%),
+    radial-gradient(circle at 50% 95%, rgba(20, 184, 166, 0.10), transparent 45%),
+    #090f1d;
+  --bg-surface: #11192c;
+  --bg-surface-elevated: rgba(17, 25, 44, 0.84);
+  --bg-subtle: #18233b;
+  --bg-hover: #21304f;
+  --border-subtle: rgba(148, 163, 184, 0.16);
+  --border-strong: rgba(148, 163, 184, 0.30);
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --shadow-card: 0 8px 28px rgba(0, 0, 0, 0.36);
+  --shadow-float: 0 20px 50px rgba(0, 0, 0, 0.55);
+
+  --tier-charter: #f59e0b;
+  --tier-charter-soft: rgba(245, 158, 11, 0.14);
+  --tier-charter-border: rgba(245, 158, 11, 0.36);
+
+  --tier-hypothesis: #a78bfa;
+  --tier-hypothesis-soft: rgba(139, 92, 246, 0.16);
+  --tier-hypothesis-border: rgba(167, 139, 250, 0.36);
+
+  --tier-causal: #2dd4bf;
+  --tier-causal-soft: rgba(20, 184, 166, 0.15);
+  --tier-causal-border: rgba(45, 212, 191, 0.36);
+
+  --tier-evidence: #60a5fa;
+  --tier-evidence-soft: rgba(59, 130, 246, 0.16);
+  --tier-evidence-border: rgba(96, 165, 250, 0.36);
+
+  --accent-rose: #fb7185;
+  --accent-rose-soft: rgba(244, 63, 94, 0.15);
+  --accent-rose-border: rgba(251, 113, 133, 0.36);
+}
+
+html {
+  font-size: 16px;
+  font-family: "Inter", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  margin: 0;
+  background: var(--bg-canvas-gradient);
+  background-attachment: fixed;
+  color: var(--text-primary);
+  font-size: 16px;
+  line-height: 1.68;
+  transition: background-color 240ms ease, color 240ms ease;
+}
+
+.surface-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+  border-radius: 20px;
+}
+
+.glass-panel {
+  background: var(--bg-surface-elevated);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-float);
+}
+
+/* Custom smooth scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Animated causal flow dashes */
+@keyframes flowDash {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+.causal-flow-active {
+  stroke-dasharray: 8 6;
+  animation: flowDash 1.1s linear infinite;
+}
+
+@keyframes pulseRing {
+  0%, 100% {
+    opacity: 0.72;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.25;
+    transform: scale(1.06);
+  }
+}
+
+.pulse-conflict {
+  animation: pulseRing 2.4s ease-in-out infinite;
+}

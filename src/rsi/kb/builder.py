@@ -11,6 +11,7 @@ from rsi.anchor.citation_verifier import CitationVerifier
 from rsi.anchor.ledger import SnapshotRecord
 from rsi.kb.formal.models import FormalProblemSpec, FormalValidationReport, FormalizationRevisionAlert
 from rsi.kb.hypothesis.models import HypothesisEvolutionReport, QuestionMiningReport
+from rsi.kb.info.chunker import DocumentFetcher
 from rsi.kb.info.connectors import MultiSourceRouter
 from rsi.kb.info.models import DeepResearchBudget, DeepResearchReport
 from rsi.kb.manager import KnowledgeBase
@@ -23,6 +24,7 @@ class SpiralBuildConfig(BaseModel):
     """Configuration for Scheme-B bottom-up four-tier initialization."""
 
     l4_budget: DeepResearchBudget = Field(default_factory=DeepResearchBudget)
+    local_only: bool = False
     enable_l3_l4_followup: bool = True
     max_followup_rounds: int = Field(default=1, ge=1, le=3)
     apply_top_l3_world_patches: bool = True
@@ -55,11 +57,13 @@ class FourTierKBBuilder:
         llm: LLMGateway,
         router: MultiSourceRouter,
         verifier: Optional[CitationVerifier] = None,
+        fetcher: Optional[DocumentFetcher] = None,
     ) -> None:
         self.kb = kb
         self.llm = llm
         self.router = router
         self.verifier = verifier or CitationVerifier(online=True, allow_grey_literature=True)
+        self.fetcher = fetcher
 
     async def build(
         self,
@@ -73,9 +77,12 @@ class FourTierKBBuilder:
         ctx_m0 = CallerContext(role=ModuleRole.M0)
         ctx_anchor = CallerContext(role=ModuleRole.ANCHOR)
 
-        # ---- Stage 1: L4 Multi-Round Deep Research + Chunking + Hybrid Index + Topic Tree ----
+        # ---- Stage 1: L4 Multi-Round Deep Research (or Local-Only Direct Ingestion) + Topic Tree ----
         if on_progress:
-            on_progress("[Stage 1/4 · L4 信息层] 启动多轮深研究、结构分块与 RAPTOR 主题树构建")
+            if cfg.local_only:
+                on_progress("[Stage 1/4 · L4 本地直通入库] 将目录内全部文献与数据直接剖析入库并构建主题树")
+            else:
+                on_progress("[Stage 1/4 · L4 信息层] 启动多轮深研究、结构分块与 RAPTOR 主题树构建")
         l4_report = await self.kb.info.run_deep_research(
             ctx=ctx_m0,
             topic=topic,
@@ -83,9 +90,12 @@ class FourTierKBBuilder:
             router=self.router,
             budget=cfg.l4_budget,
             verifier=self.verifier,
+            fetcher=self.fetcher,
             local_paths=local_paths,
             current_year=current_year,
             on_progress=on_progress,
+            local_only=cfg.local_only,
+            vault=self.kb.vault,
         )
 
         # ---- Stage 2: L2 Draft Causal World Model (4-Stage Extractor + Meek + Pearl + BOED) ----
@@ -113,7 +123,7 @@ class FourTierKBBuilder:
 
         # Optional spiral feedback into L4 when L3 identifies concrete evidence blind spots
         l4_followup: Optional[DeepResearchReport] = None
-        if cfg.enable_l3_l4_followup and q_report.suggested_l4_gaps:
+        if not cfg.local_only and cfg.enable_l3_l4_followup and q_report.suggested_l4_gaps:
             if on_progress:
                 on_progress(
                     f"[Stage 3/4 · 螺旋追搜] L3 发现 {len(q_report.suggested_l4_gaps)} 个深层缺口，回调 L4 增量深研究"

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence
 
 from rsi.anchor.citation_verifier import CitationVerifier
+from rsi.anchor.data_vault import ReadOnlyDataVault
 from rsi.anchor.ledger import ImmutableEventLedger
 from rsi.config import RSISettings
 from rsi.kb.info.chunker import DocumentFetcher, StructureAwareChunker
@@ -13,6 +14,7 @@ from rsi.kb.info.connectors import MultiSourceRouter
 from rsi.kb.info.deep_research import DeepResearchEngine
 from rsi.kb.info.distiller import QuarantinedDistiller
 from rsi.kb.info.embeddings import EmbeddingProvider, LocalHashedNGramEmbeddingProvider, build_embedding_provider
+from rsi.kb.info.local_ingestor import LocalDirectoryIngestor, LocalIngestReport
 from rsi.kb.info.models import (
     AtomicClaim,
     ChunkRecallResult,
@@ -47,8 +49,10 @@ class InformationLayerFacade:
         ess_max_single: float = 2.0,
         ess_max_total: float = 5.0,
         embedder: Optional[EmbeddingProvider] = None,
+        vault: Optional[ReadOnlyDataVault] = None,
     ) -> None:
         self.project_dir = project_dir
+        self.vault = vault
         self.store = InformationStore(
             project_dir=project_dir,
             db_path=db_path,
@@ -70,6 +74,7 @@ class InformationLayerFacade:
         router: MultiSourceRouter,
         verifier: Optional[CitationVerifier] = None,
         fetcher: Optional[DocumentFetcher] = None,
+        vault: Optional[ReadOnlyDataVault] = None,
     ) -> DeepResearchEngine:
         eff_verifier = verifier or CitationVerifier(online=True, allow_grey_literature=True)
         eff_fetcher = fetcher or DocumentFetcher(online=eff_verifier.online)
@@ -84,6 +89,70 @@ class InformationLayerFacade:
             chunker=self.chunker,
             distiller=distiller,
             topic_tree_builder=tree_builder,
+            vault=vault or self.vault,
+        )
+
+    # ============================================================
+    # 0. Direct Local Directory Ingestion (Literature + Datasets)
+    # ============================================================
+    async def ingest_local_directory(
+        self,
+        ctx: CallerContext,
+        paths: Sequence[Path],
+        llm: LLMGateway,
+        topic: str = "",
+        vault: Optional[ReadOnlyDataVault] = None,
+        active_gaps: Sequence[KnowledgeGap] = (),
+        current_year: Optional[int] = None,
+        rebuild_topic_tree: bool = True,
+        fetcher: Optional[DocumentFetcher] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> LocalIngestReport:
+        """Directly ingest ALL user-curated local literature & datasets into SQLite + DataVault."""
+        distiller = QuarantinedDistiller(llm=llm)
+        tree_builder = TopicTreeBuilder(store=self.store, embedder=self.embedder, llm=llm)
+        ingestor = LocalDirectoryIngestor(
+            store=self.store,
+            llm=llm,
+            vault=vault or self.vault,
+            fetcher=fetcher or DocumentFetcher(online=False),
+            chunker=self.chunker,
+            distiller=distiller,
+            topic_tree_builder=tree_builder,
+        )
+        return await ingestor.ingest(
+            ctx=ctx,
+            paths=paths,
+            topic=topic,
+            active_gaps=active_gaps,
+            current_year=current_year,
+            rebuild_topic_tree=rebuild_topic_tree,
+            on_progress=on_progress,
+        )
+
+    async def ingest_local_directory_from_settings(
+        self,
+        ctx: CallerContext,
+        paths: Sequence[Path],
+        settings: RSISettings,
+        topic: str = "",
+        vault: Optional[ReadOnlyDataVault] = None,
+        rebuild_topic_tree: bool = True,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> LocalIngestReport:
+        """Convenience wrapper wiring LLMGateway & EmbeddingProvider from RSISettings for local ingestion."""
+        self.configure_embedder(build_embedding_provider(settings))
+        llm = LLMGateway.from_settings(settings)
+        fetcher = DocumentFetcher.from_settings(settings, online=False)
+        return await self.ingest_local_directory(
+            ctx=ctx,
+            paths=paths,
+            llm=llm,
+            topic=topic,
+            vault=vault or self.vault,
+            rebuild_topic_tree=rebuild_topic_tree,
+            fetcher=fetcher,
+            on_progress=on_progress,
         )
 
     # ============================================================
@@ -101,9 +170,11 @@ class InformationLayerFacade:
         local_paths: Optional[Sequence[Path]] = None,
         current_year: Optional[int] = None,
         on_progress: Optional[Callable[[str], None]] = None,
+        local_only: bool = False,
+        vault: Optional[ReadOnlyDataVault] = None,
     ) -> DeepResearchReport:
-        """Run multi-round content-driven deep research and build the RAPTOR topic tree."""
-        engine = self._build_engine(llm=llm, router=router, verifier=verifier, fetcher=fetcher)
+        """Run multi-round content-driven deep research (or local-only ingestion) and build topic tree."""
+        engine = self._build_engine(llm=llm, router=router, verifier=verifier, fetcher=fetcher, vault=vault)
         return await engine.run(
             ctx=ctx,
             topic=topic,
@@ -111,6 +182,7 @@ class InformationLayerFacade:
             local_paths=local_paths,
             current_year=current_year,
             on_progress=on_progress,
+            local_only=local_only,
         )
 
     async def run_deep_research_from_settings(
@@ -121,12 +193,15 @@ class InformationLayerFacade:
         budget: Optional[DeepResearchBudget] = None,
         local_paths: Optional[Sequence[Path]] = None,
         on_progress: Optional[Callable[[str], None]] = None,
+        local_only: bool = False,
+        vault: Optional[ReadOnlyDataVault] = None,
     ) -> DeepResearchReport:
         """Convenience wrapper wiring LLMGateway, MultiSourceRouter, and EmbeddingProvider from RSISettings."""
         self.configure_embedder(build_embedding_provider(settings))
         llm = LLMGateway.from_settings(settings)
-        router = MultiSourceRouter.from_settings(settings, local_paths=local_paths)
+        router = MultiSourceRouter.from_settings(settings)
         verifier = CitationVerifier(online=settings.online_citation_verify, allow_grey_literature=True)
+        fetcher = DocumentFetcher.from_settings(settings, online=verifier.online)
         eff_budget = budget or DeepResearchBudget(
             min_rounds=settings.l4_default_min_rounds,
             max_rounds=settings.l4_default_max_rounds,
@@ -139,8 +214,11 @@ class InformationLayerFacade:
             router=router,
             budget=eff_budget,
             verifier=verifier,
+            fetcher=fetcher,
             local_paths=local_paths,
             on_progress=on_progress,
+            local_only=local_only,
+            vault=vault,
         )
 
     async def run_targeted_followup(
@@ -249,6 +327,10 @@ class InformationLayerFacade:
 
     def get_source(self, ctx: CallerContext, source_id: str) -> Optional[InfoSource]:
         return self.store.get_source(ctx, source_id)
+
+    def get_document_archive(self, ctx: CallerContext, source_id: str):
+        """Return archived full-text Markdown (from SQLite) and original downloaded file path (PDF/XML/HTML)."""
+        return self.store.get_document_archive(ctx, source_id)
 
     def list_sources(self, ctx: CallerContext, include_banned: bool = False) -> List[InfoSource]:
         return self.store.list_sources(ctx, include_banned=include_banned)

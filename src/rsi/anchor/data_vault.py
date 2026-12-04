@@ -62,10 +62,10 @@ def _sha256_file(path: Path) -> str:
     return f"sha256:{h.hexdigest()}"
 
 
-def _profile_csv(path: Path) -> tuple[int, List[str], Dict[str, float]]:
+def _profile_delimited(path: Path, delimiter: str = ",") -> tuple[int, List[str], Dict[str, float]]:
     with path.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        columns = list(reader.fieldnames or [])
+        reader = csv.DictReader(f, delimiter=delimiter)
+        columns = [c for c in (reader.fieldnames or []) if c is not None]
         missing: Dict[str, int] = {c: 0 for c in columns}
         row_count = 0
         for row in reader:
@@ -74,6 +74,41 @@ def _profile_csv(path: Path) -> tuple[int, List[str], Dict[str, float]]:
                 val = row.get(c)
                 if val is None or str(val).strip() == "":
                     missing[c] += 1
+    rates = {
+        c: round(missing[c] / row_count, 4) if row_count > 0 else 0.0
+        for c in columns
+    }
+    return row_count, columns, rates
+
+
+def _profile_csv(path: Path) -> tuple[int, List[str], Dict[str, float]]:
+    return _profile_delimited(path, delimiter=",")
+
+
+def _profile_jsonl(path: Path) -> tuple[int, List[str], Dict[str, float]]:
+    columns: List[str] = []
+    col_set: set[str] = set()
+    rows: List[Dict[str, object]] = []
+    with path.open("r", encoding="utf-8-sig") as f:
+        for line in f:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            item = json.loads(stripped)
+            if isinstance(item, dict):
+                rows.append(item)
+                for k in item.keys():
+                    ks = str(k)
+                    if ks not in col_set:
+                        col_set.add(ks)
+                        columns.append(ks)
+    row_count = len(rows)
+    missing: Dict[str, int] = {c: 0 for c in columns}
+    for r in rows:
+        for c in columns:
+            val = r.get(c)
+            if val is None or str(val).strip() == "":
+                missing[c] += 1
     rates = {
         c: round(missing[c] / row_count, 4) if row_count > 0 else 0.0
         for c in columns
@@ -136,6 +171,7 @@ class ReadOnlyDataVault:
         public_source: Optional[PublicDatasetProvenance] = None,
         original_filename: Optional[str] = None,
         expected_sha256: Optional[str] = None,
+        deduplicate_by_sha256: bool = False,
     ) -> DataVaultEntry:
         CaMeLGuard.assert_allowed(ctx, ResourceKind.DATA_VAULT, ActionKind.MOUNT_PRIVATE_DATA)
         src = Path(source_path).resolve()
@@ -155,12 +191,32 @@ class ReadOnlyDataVault:
             missing_rates: Dict[str, float] = {}
             if ext == ".csv":
                 row_count, columns, missing_rates = _profile_csv(dest)
+            elif ext == ".tsv":
+                row_count, columns, missing_rates = _profile_delimited(dest, delimiter="\t")
+            elif ext == ".jsonl":
+                row_count, columns, missing_rates = _profile_jsonl(dest)
             elif ext == ".json":
                 parsed = json.loads(dest.read_text(encoding="utf-8"))
                 if isinstance(parsed, list):
                     row_count = len(parsed)
                     if parsed and isinstance(parsed[0], dict):
-                        columns = list(parsed[0].keys())
+                        columns = [str(k) for k in parsed[0].keys()]
+                        missing = {c: 0 for c in columns}
+                        for row in parsed:
+                            if isinstance(row, dict):
+                                for c in columns:
+                                    val = row.get(c)
+                                    if val is None or str(val).strip() == "":
+                                        missing[c] += 1
+                        missing_rates = {
+                            c: round(missing[c] / row_count, 4) if row_count > 0 else 0.0
+                            for c in columns
+                        }
+                elif isinstance(parsed, dict):
+                    columns = [str(k) for k in parsed.keys()]
+                    list_lens = [len(v) for v in parsed.values() if isinstance(v, list)]
+                    if list_lens:
+                        row_count = max(list_lens)
             entry = DataVaultEntry(
                 dataset_id=dataset_id, original_filename=original_filename or src.name,
                 stored_path=dest.as_posix(), sha256=digest, size_bytes=dest.stat().st_size,
@@ -178,6 +234,12 @@ class ReadOnlyDataVault:
                         self.get_verified_path(ctx, previous.dataset_id)
                         dest.unlink()
                         return previous
+                if deduplicate_by_sha256 and not public_source:
+                    for previous in entries:
+                        if previous.source_kind == "private_upload" and previous.sha256 == digest:
+                            self.get_verified_path(ctx, previous.dataset_id)
+                            dest.unlink()
+                            return previous
                 self._save_manifest([*entries, entry])
         except BaseException:
             dest.unlink(missing_ok=True)

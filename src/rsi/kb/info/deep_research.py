@@ -12,9 +12,11 @@ from uuid import uuid4
 
 from rsi.anchor.camel_guard import CaMeLGuard
 from rsi.anchor.citation_verifier import CitationVerifier
+from rsi.anchor.data_vault import ReadOnlyDataVault
 from rsi.kb.info.chunker import DocumentFetcher, StructureAwareChunker
-from rsi.kb.info.connectors import LocalCorpusConnector, MultiSourceRouter, _hit_dedup_key
+from rsi.kb.info.connectors import MultiSourceRouter, _hit_dedup_key
 from rsi.kb.info.distiller import QuarantinedDistiller
+from rsi.kb.info.local_ingestor import LocalDirectoryIngestor, scan_local_paths
 from rsi.kb.info.models import (
     AtomicClaim,
     DeepReadCandidate,
@@ -199,6 +201,7 @@ class DeepResearchEngine:
         chunker: Optional[StructureAwareChunker] = None,
         distiller: Optional[QuarantinedDistiller] = None,
         topic_tree_builder: Optional[TopicTreeBuilder] = None,
+        vault: Optional[ReadOnlyDataVault] = None,
     ) -> None:
         self.llm = llm
         self.router = router
@@ -208,6 +211,7 @@ class DeepResearchEngine:
         self.chunker = chunker or StructureAwareChunker()
         self.distiller = distiller or QuarantinedDistiller(llm=llm)
         self.topic_tree_builder = topic_tree_builder
+        self.vault = vault
 
     async def _decompose_facets(
         self,
@@ -403,6 +407,10 @@ class DeepResearchEngine:
             chunks=chunks,
             raw_markdown=fetched.raw_markdown,
             current_year=current_year,
+            original_bytes=fetched.original_bytes,
+            original_ext=fetched.original_ext,
+            original_mime=fetched.original_mime,
+            fulltext_origin=fetched.origin,
         )
 
         # Register discovered public dataset if grounded in text
@@ -444,6 +452,10 @@ class DeepResearchEngine:
         raw_md = self.store.read_raw_document(ctx, source_id) or ""
 
         # If previously ABSTRACT_ONLY, try fetching full text now
+        orig_bytes: Optional[bytes] = None
+        orig_ext = ""
+        orig_mime = ""
+        ft_origin = src.fulltext_origin
         if src.reading_depth == ReadingDepth.ABSTRACT_ONLY:
             hit = RawSearchHit(
                 provider="deep_read_upgrade",
@@ -461,6 +473,10 @@ class DeepResearchEngine:
             fetched = await self.fetcher.fetch(hit, fetch_full_text=True)
             if fetched.reading_depth != ReadingDepth.ABSTRACT_ONLY:
                 raw_md = fetched.raw_markdown
+                orig_bytes = fetched.original_bytes
+                orig_ext = fetched.original_ext
+                orig_mime = fetched.original_mime
+                ft_origin = fetched.origin
                 existing_chunks = self.chunker.chunk(source_id=src.source_id, markdown_text=raw_md)
                 src = src.model_copy(update={"reading_depth": ReadingDepth.FULL_TEXT_CHUNKED})
         else:
@@ -533,6 +549,10 @@ class DeepResearchEngine:
             chunks=existing_chunks,
             raw_markdown=raw_md or None,
             current_year=current_year,
+            original_bytes=orig_bytes,
+            original_ext=orig_ext,
+            original_mime=orig_mime,
+            fulltext_origin=ft_origin,
         )
         return persisted, [gn.model_copy(update={"source_id": persisted.source_id}) for gn in gap_notes]
 
@@ -664,12 +684,6 @@ class DeepResearchEngine:
             queries_run: List[str] = []
             snowball_seeds: List[str] = []
 
-            # Ingest user-supplied local documents on the first round
-            if r_idx == start_round and local_paths:
-                local_conn = LocalCorpusConnector(local_paths)
-                local_hits = await local_conn.search(memory.research_topic, limit=12, round_num=r_idx)
-                candidate_hits.extend(local_hits)
-
             # 1. Execute planned search queries
             tried_set = {q.strip().lower() for q in memory.queries_executed}
             for pq in plan.queries:
@@ -749,6 +763,33 @@ class DeepResearchEngine:
                     new_sources.append(src)
                     new_chunks_count += len(chks)
                 round_gap_notes.extend(notes)
+
+            # 3b. Losslessly ingest ALL user-supplied local documents & datasets on the first round
+            if r_idx == start_round and local_paths:
+                local_ingestor = LocalDirectoryIngestor(
+                    store=self.store,
+                    llm=self.llm,
+                    vault=self.vault,
+                    fetcher=self.fetcher,
+                    chunker=self.chunker,
+                    distiller=self.distiller,
+                    topic_tree_builder=None,
+                )
+                local_report = await local_ingestor.ingest(
+                    ctx=ctx,
+                    paths=local_paths,
+                    topic=memory.research_topic,
+                    active_gaps=memory.gaps,
+                    current_year=now_year,
+                    rebuild_topic_tree=False,
+                    on_progress=on_progress,
+                )
+                for lsrc in local_report.ingested_sources:
+                    new_sources.append(lsrc)
+                    seen_keys.add(f"title:{re.sub(r'[^a-z0-9\u4e00-\u9fff]+', '', lsrc.title.lower())}")
+                new_chunks_count += local_report.total_chunks_stored
+                round_gap_notes.extend(local_report.gap_notes)
+                rejected_hits += len(local_report.failed_files)
 
             # 4. Execute planned targeted deep-reads on existing sources
             deep_read_done: List[str] = []
@@ -850,10 +891,76 @@ class DeepResearchEngine:
         local_paths: Optional[Sequence[Path]] = None,
         current_year: Optional[int] = None,
         on_progress: Optional[Callable[[str], None]] = None,
+        local_only: bool = False,
     ) -> DeepResearchReport:
-        """Start a fresh multi-round deep research session from Round 0."""
+        """Start a fresh multi-round deep research session (or local-only direct ingestion)."""
         eff_budget = budget or DeepResearchBudget()
-        local_titles = [Path(p).stem for p in (local_paths or [])]
+        now_year = current_year or datetime.now(timezone.utc).year
+        local_titles: List[str] = []
+        if local_paths:
+            manifest = scan_local_paths(local_paths)
+            local_titles = [
+                *(f"[文献] {p.name}" for p in manifest.documents),
+                *(f"[数据] {p.name}" for p in manifest.datasets),
+            ]
+
+        if local_only:
+            if not local_paths:
+                raise ValueError("local_only=True requires at least one path in local_paths")
+            if on_progress:
+                on_progress("L4 本地直通模式 · 直接将目录内全部文献与数据剖析入库")
+            ingestor = LocalDirectoryIngestor(
+                store=self.store,
+                llm=self.llm,
+                vault=self.vault,
+                fetcher=self.fetcher,
+                chunker=self.chunker,
+                distiller=self.distiller,
+                topic_tree_builder=self.topic_tree_builder,
+            )
+            local_report = await ingestor.ingest(
+                ctx=ctx,
+                paths=local_paths,
+                topic=topic,
+                current_year=now_year,
+                rebuild_topic_tree=True,
+                on_progress=on_progress,
+            )
+            all_sources = self.store.list_sources(ctx, include_banned=False)
+            all_chunks = self.store.list_chunks(ctx, include_banned=False)
+            all_claims = self.store.list_claims(ctx, include_banned=False)
+            memory = ResearchWorkingMemory(
+                research_topic=topic,
+                round_num=1,
+                ingested_source_ids=[s.source_id for s in all_sources],
+                stop_reason="local_only_ingested",
+            )
+            self.store.save_session_memory(ctx, memory, status="completed")
+            summary = DeepResearchRoundSummary(
+                round_num=1,
+                strategy_summary=(
+                    f"本地目录直通入库：{local_report.ingested_documents} 篇文献、"
+                    f"{local_report.ingested_datasets} 份数据"
+                ),
+                new_sources_ingested=len(local_report.ingested_sources),
+                new_chunks_stored=local_report.total_chunks_stored,
+                new_claims_extracted=local_report.total_claims_extracted,
+                rejected_hits=len(local_report.failed_files),
+                reflection_summary="用户提供的本地目录资料已全量无损入库并构建主题导览树。",
+            )
+            return DeepResearchReport(
+                session_id=memory.session_id,
+                research_topic=topic,
+                rounds_executed=1,
+                total_sources=len(all_sources),
+                total_chunks=len(all_chunks),
+                total_claims=len(all_claims),
+                stop_reason="local_only_ingested",
+                working_memory=memory,
+                round_summaries=[summary],
+                landscape=local_report.landscape,
+            )
+
         if on_progress:
             on_progress("L4 深研究 Round 0 · 多视角拆解课题与初始知识缺口")
         memory = await self._decompose_facets(topic, local_titles=local_titles)
@@ -864,7 +971,7 @@ class DeepResearchEngine:
             budget=eff_budget,
             start_round=1,
             local_paths=local_paths,
-            current_year=current_year,
+            current_year=now_year,
             on_progress=on_progress,
         )
 

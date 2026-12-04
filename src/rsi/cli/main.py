@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import signal
 from pathlib import Path
 from typing import List, Optional
 
@@ -14,6 +15,7 @@ from rich.table import Table
 from rsi.anchor.citation_verifier import CitationVerifier
 from rsi.config import RSISettings
 from rsi.kb.builder import FourTierKBBuilder, SpiralBuildConfig
+from rsi.kb.info.chunker import DocumentFetcher
 from rsi.kb.info.connectors import MultiSourceRouter
 from rsi.kb.info.embeddings import build_embedding_provider
 from rsi.kb.info.models import DeepResearchBudget
@@ -66,22 +68,25 @@ def kb_build(
     project: str = typer.Option("default_study", "--project", "-p", help="Project ID"),
     workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Custom project directory"),
     max_rounds: Optional[int] = typer.Option(None, "--max-rounds", help="L4 deep research max rounds"),
-    local_dir: Optional[List[Path]] = typer.Option(None, "--local", "-l", help="Local PDF/MD/TXT files or folders"),
+    local_dir: Optional[List[Path]] = typer.Option(None, "--local", "-l", help="Local literature & dataset files or folders"),
+    local_only: bool = typer.Option(False, "--local-only", help="Build strictly from --local files/folders without web search"),
 ) -> None:
     """Run full Scheme-B bottom-up 4-tier spiral construction (L4 -> L2 <-> L3 -> L1)."""
     settings = RSISettings()
     kb = _open_kb(settings, project, workspace=workspace)
     llm = LLMGateway.from_settings(settings)
-    router = MultiSourceRouter.from_settings(settings, local_paths=local_dir)
+    router = MultiSourceRouter.from_settings(settings)
     verifier = CitationVerifier(online=settings.online_citation_verify, allow_grey_literature=True)
+    fetcher = DocumentFetcher.from_settings(settings, online=verifier.online)
     cfg = SpiralBuildConfig(
         l4_budget=DeepResearchBudget(
             min_rounds=settings.l4_default_min_rounds,
             max_rounds=max_rounds if max_rounds is not None else settings.l4_default_max_rounds,
             max_sources_total=settings.l4_max_sources_total,
-        )
+        ),
+        local_only=local_only,
     )
-    builder = FourTierKBBuilder(kb=kb, llm=llm, router=router, verifier=verifier)
+    builder = FourTierKBBuilder(kb=kb, llm=llm, router=router, verifier=verifier, fetcher=fetcher)
     report = asyncio.run(
         builder.build(
             topic=topic,
@@ -90,14 +95,48 @@ def kb_build(
             on_progress=lambda msg: console.print(f"[cyan]•[/cyan] {msg}"),
         )
     )
+    vault_count = len(kb.vault.list_entries(_ctx_m0()))
     console.print(
         Panel(
-            f"[bold]L4 Info[/bold]: {report.l4_report.total_sources} sources | {report.l4_report.total_chunks} chunks | {report.l4_report.total_claims} claims\n"
+            f"[bold]L4 Info[/bold]: {report.l4_report.total_sources} sources | {report.l4_report.total_chunks} chunks | {report.l4_report.total_claims} claims | {vault_count} vault datasets\n"
             f"[bold]L2 World[/bold]: {report.l2_report.variables_created} variables | {report.l2_report.edges_created} edges | Meek oriented={len(report.l2_report.meek_report.oriented_steps)}\n"
             f"[bold]L3 Hypothesis[/bold]: {len(report.l3_questions_report.questions)} questions | {len(report.l3_hypotheses_report.surviving_hypotheses)} surviving hypotheses | {len(report.l3_hypotheses_report.debate_matches)} debates\n"
             f"[bold]L1 Formal[/bold]: v{report.l1_spec.version} ({report.l1_spec.paradigm.value}) | {len(report.l1_spec.symbols)} symbols | validation_ok={report.l1_validation.ok}\n"
             f"[bold]Snapshot[/bold]: {report.snapshot.label if report.snapshot else 'none'}",
             title=f"Four-Tier KB Build Complete — {project}",
+        )
+    )
+
+
+@kb_app.command("ingest")
+def kb_ingest(
+    paths: List[Path] = typer.Argument(..., help="Local files or directories containing literature & datasets"),
+    project: str = typer.Option("default_study", "--project", "-p", help="Project ID"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Custom project directory"),
+    topic: str = typer.Option("", "--topic", "-t", help="Optional research topic context for LLM distillation"),
+    no_topic_tree: bool = typer.Option(False, "--no-topic-tree", help="Skip rebuilding the L4 topic tree"),
+) -> None:
+    """Directly ingest ALL user-curated literature & datasets from local folder(s) into SQLite + DataVault."""
+    settings = RSISettings()
+    kb = _open_kb(settings, project, workspace=workspace)
+    report = asyncio.run(
+        kb.info.ingest_local_directory_from_settings(
+            ctx=_ctx_m0(),
+            paths=paths,
+            settings=settings,
+            topic=topic,
+            vault=kb.vault,
+            rebuild_topic_tree=not no_topic_tree,
+            on_progress=lambda msg: console.print(f"[cyan]•[/cyan] {msg}"),
+        )
+    )
+    console.print(
+        Panel(
+            f"[bold]Documents[/bold]: {report.ingested_documents}/{report.scanned_documents} ingested\n"
+            f"[bold]Datasets[/bold]: {report.ingested_datasets}/{report.scanned_datasets} mounted & indexed\n"
+            f"[bold]Stored[/bold]: {report.total_chunks_stored} chunks | {report.total_claims_extracted} claims\n"
+            f"[bold]Skipped (already in KB)[/bold]: {len(report.skipped_existing)} | [bold]Unsupported[/bold]: {len(report.unsupported_files)} | [bold]Failed[/bold]: {len(report.failed_files)}",
+            title=f"Local Directory Ingestion Complete — {project}",
         )
     )
 
@@ -114,6 +153,7 @@ def kb_inspect(project: str = typer.Argument(..., help="Project ID")) -> None:
     qs = kb.hypothesis.list_questions(ctx)
     hyps = kb.hypothesis.list_hypotheses(ctx)
     spec = kb.formal.get_spec(ctx)
+    vault_entries = kb.vault.list_entries(ctx)
 
     console.print(
         Panel(
@@ -121,7 +161,7 @@ def kb_inspect(project: str = typer.Argument(..., help="Project ID")) -> None:
             f"L1 Formal Spec: {f'v{spec.version} ({spec.paradigm.value}, {len(spec.symbols)} symbols, {spec.status.value})' if spec else 'not synthesized'}\n"
             f"L2 World Model: {len(world_state.active_variables())} variables | {len(world_state.active_edges())} edges | {len(world_state.equations)} SCM equations\n"
             f"L3 Hypotheses: {len(qs)} research questions | {len(hyps)} hypotheses | {len(kb.hypothesis.list_debates(ctx))} debates\n"
-            f"L4 Info Layer: {landscape.source_count} sources | {landscape.chunk_count} chunks | {landscape.claim_count} claims\n"
+            f"L4 Info Layer: {landscape.source_count} sources | {landscape.chunk_count} chunks | {landscape.claim_count} claims | {len(vault_entries)} vault datasets\n"
             f"Ledger Chain Valid: {verify.ok} ({verify.total_events} events)",
             title="Four-Tier Knowledge Base Status",
         )
@@ -131,6 +171,18 @@ def kb_inspect(project: str = typer.Argument(..., help="Project ID")) -> None:
 # ============================================================
 # L4 Information Layer Commands (`rsi info ...`)
 # ============================================================
+@info_app.command("ingest")
+def info_ingest(
+    paths: List[Path] = typer.Argument(..., help="Local files or directories containing literature & datasets"),
+    project: str = typer.Option("default_study", "--project", "-p", help="Project ID"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="Custom project directory"),
+    topic: str = typer.Option("", "--topic", "-t", help="Optional research topic context"),
+    no_topic_tree: bool = typer.Option(False, "--no-topic-tree", help="Skip rebuilding the L4 topic tree"),
+) -> None:
+    """Directly ingest a local directory of literature and datasets into L4 + ReadOnlyDataVault."""
+    kb_ingest(paths=paths, project=project, workspace=workspace, topic=topic, no_topic_tree=no_topic_tree)
+
+
 @info_app.command("research")
 def info_research(
     topic: str = typer.Argument(..., help="Cross-disciplinary research topic"),
@@ -139,9 +191,10 @@ def info_research(
     min_rounds: Optional[int] = typer.Option(None, "--min-rounds", help="Minimum deep research rounds"),
     max_rounds: Optional[int] = typer.Option(None, "--max-rounds", help="Maximum deep research rounds"),
     max_sources: Optional[int] = typer.Option(None, "--max-sources", help="Maximum sources to ingest"),
-    local_dir: Optional[List[Path]] = typer.Option(None, "--local", "-l", help="Local PDF/MD/TXT files or folders"),
+    local_dir: Optional[List[Path]] = typer.Option(None, "--local", "-l", help="Local literature & dataset files or folders"),
+    local_only: bool = typer.Option(False, "--local-only", help="Ingest strictly from --local without online search"),
 ) -> None:
-    """Run L4 multi-round autonomous Deep Research, chunking, distillation, and RAPTOR topic tree build."""
+    """Run L4 multi-round autonomous Deep Research (or local-only ingestion) and build RAPTOR topic tree."""
     settings = RSISettings()
     kb = _open_kb(settings, project, workspace=workspace)
     budget = DeepResearchBudget(
@@ -156,6 +209,8 @@ def info_research(
             settings=settings,
             budget=budget,
             local_paths=local_dir,
+            local_only=local_only,
+            vault=kb.vault,
             on_progress=lambda msg: console.print(f"[cyan]•[/cyan] {msg}"),
         )
     )
@@ -207,15 +262,18 @@ def info_query(
 
 @info_app.command("inspect")
 def info_inspect(project: str = typer.Argument(..., help="Project ID")) -> None:
-    """Inspect L4 topic tree landscape and latest working memory."""
+    """Inspect L4 topic tree landscape, mounted datasets, and latest working memory."""
     settings = RSISettings()
     kb = _open_kb(settings, project)
     ctx = _ctx_m0()
     landscape = kb.info.get_landscape(ctx)
+    datasets = kb.info.list_public_datasets(ctx)
+    vault_entries = kb.vault.list_entries(ctx)
     console.print(
         Panel(
             f"Sources: {landscape.source_count} | Chunks: {landscape.chunk_count} | Claims: {landscape.claim_count}\n"
-            f"Clusters: {len(landscape.clusters)} | Contradictions: {len(landscape.contradictions)}",
+            f"Clusters: {len(landscape.clusters)} | Contradictions: {len(landscape.contradictions)}\n"
+            f"Datasets Registered: {len(datasets)} | Vault Mounted Files: {len(vault_entries)}",
             title=f"L4 Information Layer — {project}",
         )
     )
@@ -323,6 +381,60 @@ def formal_inspect(project: str = typer.Argument(..., help="Project ID")) -> Non
             title="L1 Cross-Layer Compiler Check",
         )
     )
+
+
+@app.command("ui")
+def launch_ui(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host address"),
+    port: int = typer.Option(8765, "--port", "-p", help="Server port"),
+    no_demo: bool = typer.Option(False, "--no-demo", help="Skip seeding built-in demo study"),
+    no_local_services: bool = typer.Option(
+        False,
+        "--no-local-services",
+        help="Do not start the local Ollama embedding server on demand",
+    ),
+) -> None:
+    """Launch the Scientific RSI Interactive Web UI & Knowledge Atlas."""
+    import uvicorn
+
+    from rsi.web import services
+    from rsi.web.app import create_app
+
+    settings = RSISettings()
+
+    # Bring up the local embedding server only when we actually need it, and take it
+    # back down on exit. Skipped entirely for remote or unset embedding endpoints.
+    managed_ollama = False
+    if not no_local_services and settings.embedding_base_url.strip():
+        managed_ollama = services.ensure_running(settings.embedding_base_url)
+        if not managed_ollama:
+            console.print(
+                "[yellow]提示：本地 Ollama 未能启动，将回退到内置本地向量（效果会下降）。[/yellow]"
+            )
+
+    web_app = create_app(settings=settings, auto_seed_demo=not no_demo)
+    console.print(
+        Panel(
+            f"[bold green]Scientific RSI · 科研知识探索台已启动[/bold green]\n"
+            f"访问地址：[bold cyan]http://{host}:{port}[/bold cyan]",
+            title="Scientific RSI Web UI",
+        )
+    )
+
+    cleanup = lambda: managed_ollama and services.stop(settings.embedding_base_url)
+    # SIGTERM/SIGINT normally bypass `finally` (uvicorn re-raises on SIGINT, but a plain
+    # SIGTERM just kills the process), so register explicit handlers as well.
+    def _on_signal(signum: int, _frame: object) -> None:
+        cleanup()
+        raise SystemExit(128 + signum)
+
+    previous = {sig: signal.signal(sig, _on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        uvicorn.run(web_app, host=host, port=port, log_level="warning")
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        cleanup()
 
 
 if __name__ == "__main__":

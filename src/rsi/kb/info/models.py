@@ -52,6 +52,7 @@ class RawSearchHit(BaseModel):
     pmcid: Optional[str] = None
     url: Optional[str] = None
     oa_pdf_url: Optional[str] = None
+    candidate_urls: List[str] = Field(default_factory=list)
     local_path: Optional[str] = None
     raw_text: str = ""
     full_text: str = ""
@@ -149,6 +150,8 @@ class InfoSource(BaseModel):
     pmcid: Optional[str] = None
     url: Optional[str] = None
     raw_doc_path: Optional[str] = None
+    original_file_path: Optional[str] = None
+    fulltext_origin: str = ""
     sample_size: int = 0
     source_tier: SourceTier = SourceTier.PREPRINT
     study_design: StudyDesign = StudyDesign.OBSERVATIONAL_EMPIRICAL
@@ -480,11 +483,11 @@ class ReflectionUpdate(BaseModel):
 
 
 class DeepResearchBudget(BaseModel):
-    min_rounds: int = Field(default=2, ge=1, le=20)
-    max_rounds: int = Field(default=5, ge=1, le=20)
-    max_sources_total: int = Field(default=24, ge=1, le=200)
-    max_fulltext_per_round: int = Field(default=4, ge=1, le=20)
-    max_hits_per_query: int = Field(default=5, ge=1, le=15)
+    min_rounds: int = Field(default=2, ge=1, le=100)
+    max_rounds: int = Field(default=5, ge=1, le=1000)
+    max_sources_total: int = Field(default=24, ge=1, le=5000)
+    max_fulltext_per_round: int = Field(default=4, ge=1, le=50)
+    max_hits_per_query: int = Field(default=5, ge=1, le=25)
     min_marginal_new_claims: int = Field(default=2, ge=0, le=50)
     enable_triage: bool = True
 

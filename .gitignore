@@ -22,6 +22,10 @@ runs/
 *.db-wal
 *.db-shm
 
+# Node / Frontend
+node_modules/
+*.tsbuildinfo
+
 # IDE / OS
 .vscode/
 .idea/

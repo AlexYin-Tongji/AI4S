@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -49,6 +50,8 @@ class InformationStore:
         self.project_dir = project_dir
         self.documents_dir = project_dir / "documents"
         self.documents_dir.mkdir(parents=True, exist_ok=True)
+        self.raw_documents_dir = self.documents_dir / "raw"
+        self.raw_documents_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.ledger = ledger
@@ -134,6 +137,18 @@ class InformationStore:
                     payload_json TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS l4_documents (
+                    source_id TEXT PRIMARY KEY,
+                    full_markdown TEXT NOT NULL,
+                    original_file_path TEXT,
+                    original_mime TEXT,
+                    original_sha256 TEXT,
+                    fulltext_origin TEXT NOT NULL DEFAULT '',
+                    byte_size INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (source_id) REFERENCES l4_sources(source_id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS l4_research_sessions (
                     session_id TEXT PRIMARY KEY,
                     research_topic TEXT NOT NULL,
@@ -163,21 +178,63 @@ class InformationStore:
             CaMeLGuard.assert_allowed(ctx, ResourceKind.T3_COLD_POOL, ActionKind.READ_RESTRICTED)
 
     # ============================================================
-    # Raw Document Vault (documents/)
+    # Raw Document Vault (documents/ + documents/raw/ + l4_documents)
     # ============================================================
     def save_raw_document(self, source_id: str, raw_markdown: str) -> str:
-        """Persist raw Markdown document to project_dir/documents/ and return relative path."""
+        """Persist clean full-text Markdown to project_dir/documents/ and return relative path."""
         rel_path = f"documents/{source_id}.md"
         full_path = self.project_dir / rel_path
         full_path.write_text(raw_markdown, encoding="utf-8")
         return rel_path
 
+    def save_original_file(self, source_id: str, data: bytes, ext: str = ".pdf") -> Tuple[str, str]:
+        """Persist original downloaded PDF/XML/HTML bytes to project_dir/documents/raw/ and return (rel_path, sha256)."""
+        clean_ext = ext if ext.startswith(".") else f".{ext}"
+        rel_path = f"documents/raw/{source_id}{clean_ext}"
+        full_path = self.project_dir / rel_path
+        full_path.write_bytes(data)
+        digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
+        return rel_path, digest
+
     def read_raw_document(self, ctx: CallerContext, source_id: str) -> Optional[str]:
         self._assert_read(ctx)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT full_markdown FROM l4_documents WHERE source_id = ?", (source_id,)
+            ).fetchone()
+            if row is not None and row["full_markdown"]:
+                return str(row["full_markdown"])
         path = self.documents_dir / f"{source_id}.md"
         if not path.is_file():
             return None
         return path.read_text(encoding="utf-8", errors="ignore")
+
+    def get_document_archive(self, ctx: CallerContext, source_id: str) -> Optional[Dict[str, Any]]:
+        """Return full-text Markdown and archived original file metadata (PDF/XML/HTML) from SQLite."""
+        self._assert_read(ctx)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT source_id, full_markdown, original_file_path, original_mime,
+                       original_sha256, fulltext_origin, byte_size, updated_at
+                FROM l4_documents WHERE source_id = ?
+                """,
+                (source_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        orig_rel = row["original_file_path"]
+        return {
+            "source_id": row["source_id"],
+            "full_markdown": row["full_markdown"],
+            "original_file_path": orig_rel,
+            "original_abs_path": str((self.project_dir / orig_rel).resolve()) if orig_rel else None,
+            "original_mime": row["original_mime"] or "",
+            "original_sha256": row["original_sha256"] or "",
+            "fulltext_origin": row["fulltext_origin"] or "",
+            "byte_size": int(row["byte_size"] or 0),
+            "updated_at": row["updated_at"],
+        }
 
     # ============================================================
     # Sources, Chunks & Claims Ingestion
@@ -189,8 +246,12 @@ class InformationStore:
         chunks: Sequence[DocumentChunk] = (),
         raw_markdown: Optional[str] = None,
         current_year: Optional[int] = None,
+        original_bytes: Optional[bytes] = None,
+        original_ext: str = "",
+        original_mime: str = "",
+        fulltext_origin: str = "",
     ) -> InfoSource:
-        """Atomically ingest a Q-LLM-quarantined InfoSource, its DocumentChunks, and AtomicClaims."""
+        """Atomically ingest a Q-LLM-quarantined InfoSource, DocumentChunks, AtomicClaims & full-text archive."""
         CaMeLGuard.assert_allowed(ctx, ResourceKind.T3_COLD_POOL, ActionKind.WRITE_QUARANTINED)
         CaMeLGuard.assert_quarantined_provenance(source.quarantine_verified)
 
@@ -209,6 +270,15 @@ class InformationStore:
         raw_doc_path = source.raw_doc_path
         if raw_markdown:
             raw_doc_path = self.save_raw_document(source.source_id, raw_markdown)
+
+        orig_rel_path = source.original_file_path
+        orig_sha256 = ""
+        orig_size = len(raw_markdown.encode("utf-8")) if raw_markdown else 0
+        if original_bytes and original_ext:
+            orig_rel_path, orig_sha256 = self.save_original_file(source.source_id, original_bytes, ext=original_ext)
+            orig_size = len(original_bytes)
+
+        eff_origin = fulltext_origin or source.fulltext_origin
 
         normalized_chunks = [
             c.model_copy(
@@ -239,6 +309,8 @@ class InformationStore:
         enriched = source.model_copy(
             update={
                 "raw_doc_path": raw_doc_path,
+                "original_file_path": orig_rel_path,
+                "fulltext_origin": eff_origin,
                 "quality_weight": round(quality_w, 6),
                 "depth_weight": round(depth_w, 6),
                 "gamma_discount": round(gamma, 6),
@@ -271,6 +343,25 @@ class InformationStore:
                     enriched.model_dump_json(),
                 ),
             )
+            if raw_markdown or orig_rel_path:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO l4_documents (
+                        source_id, full_markdown, original_file_path, original_mime,
+                        original_sha256, fulltext_origin, byte_size, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        enriched.source_id,
+                        raw_markdown or "",
+                        orig_rel_path,
+                        original_mime,
+                        orig_sha256,
+                        eff_origin,
+                        orig_size,
+                        _utc_now(),
+                    ),
+                )
             if normalized_chunks:
                 conn.execute("DELETE FROM l4_chunks WHERE source_id = ?", (enriched.source_id,))
                 for ch in normalized_chunks:
@@ -633,6 +724,22 @@ class InformationStore:
                     now,
                 ),
             )
+
+    def load_latest_session(self) -> Optional[Tuple[str, ResearchWorkingMemory]]:
+        """Read back the most recent research session as (status, memory).
+
+        Used to recover UI state after a server restart clears the in-memory job registry.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT status, memory_json FROM l4_research_sessions ORDER BY updated_at DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            return str(row["status"]), ResearchWorkingMemory.model_validate_json(str(row["memory_json"]))
+        except Exception:
+            return None
 
     def save_round_checkpoint(
         self,

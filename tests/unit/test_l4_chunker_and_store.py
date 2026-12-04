@@ -155,6 +155,106 @@ async def test_document_fetcher_local_markdown_and_fallback(tmp_path: Path) -> N
     assert doc_abs.origin == "abstract_fallback"
 
 
+from rsi.kb.info.chunker import parse_elsevier_xml_to_markdown
+from rsi.kb.info.connectors import _extract_arxiv_id_from_url, _extract_doi_from_url, _prioritize_candidate_urls
+from rsi.kb.info.pdf_parser import detect_available_pdf_backends, parse_pdf_bytes_to_markdown
+
+
+def test_url_metadata_extraction_and_elsevier_xml_parser() -> None:
+    assert _extract_arxiv_id_from_url("https://arxiv.org/pdf/2309.15291.pdf") == "2309.15291"
+    assert _extract_arxiv_id_from_url("http://arxiv.org/abs/2502.07070v1") == "2502.07070v1"
+    assert _extract_doi_from_url("https://www.nature.com/articles/s41467-025-58818-y?draft=marketing#1") == "10.1038/s41467-025-58818-y"
+    ordered = _prioritize_candidate_urls([
+        "https://www.sciencedirect.com/science/article/pii/S123",
+        "https://arxiv.org/pdf/2309.15291.pdf",
+        "https://europepmc.org/article/PMC/PMC12345",
+    ])
+    assert ordered[0] == "https://arxiv.org/pdf/2309.15291.pdf"
+    assert ordered[1] == "https://europepmc.org/article/PMC/PMC12345"
+
+    els_xml = """
+    <full-text-retrieval-response>
+      <originalText>
+        <section>
+          <section-title>1. Introduction</section-title>
+          <para>Fast charging induces lithium plating on graphite anodes at low temperatures.</para>
+        </section>
+      </originalText>
+    </full-text-retrieval-response>
+    """
+    md = parse_elsevier_xml_to_markdown(els_xml)
+    assert "## 1. Introduction" in md
+    assert "lithium plating" in md
+
+
+def test_pdf_parser_backend_detection_and_graceful_empty_handling() -> None:
+    backends = detect_available_pdf_backends()
+    assert "pymupdf4llm" in backends
+    assert "pypdf" in backends
+    empty_res = parse_pdf_bytes_to_markdown(b"")
+    assert empty_res.markdown == ""
+    assert empty_res.backend_used == "none"
+    bad_res = parse_pdf_bytes_to_markdown(b"not a valid pdf")
+    assert bad_res.markdown == ""
+
+    # Generate a real multi-section PDF in memory and verify pymupdf4llm parses it cleanly
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "1. Introduction", fontsize=16)
+    page.insert_text(
+        (72, 100),
+        "Fast charging induces lithium plating on graphite anodes at low ambient temperature.",
+        fontsize=11,
+    )
+    page.insert_text((72, 140), "2. Limitations", fontsize=16)
+    page.insert_text(
+        (72, 168),
+        "Single-cell tests omit pack-level thermal gradients across cold climates.",
+        fontsize=11,
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    res = parse_pdf_bytes_to_markdown(pdf_bytes, backend="auto")
+    assert res.backend_used == "pymupdf4llm"
+    assert res.page_count == 1
+    assert "lithium plating" in res.markdown
+    assert "Limitations" in res.markdown
+
+
+def test_document_archive_stores_markdown_in_sqlite_and_original_file(tmp_path: Path) -> None:
+    kb = KnowledgeBase("proj_doc_archive", tmp_path / "proj_doc_archive")
+    ctx = _ctx_m0()
+    src = InfoSource(
+        title="Archived Full-Text Study",
+        pub_year=2025,
+        source_tier=SourceTier.PEER_REVIEWED,
+        study_design=StudyDesign.CONTROLLED_EXPERIMENT,
+        reading_depth=ReadingDepth.FULL_TEXT_CHUNKED,
+        quarantine_verified=True,
+    )
+    fake_pdf = b"%PDF-1.4\nfake archived pdf bytes\n"
+    ingested = kb.info.store.ingest_source_bundle(
+        ctx=ctx,
+        source=src,
+        raw_markdown="# Abstract\n\nFull markdown stored inside SQLite and documents/.",
+        original_bytes=fake_pdf,
+        original_ext=".pdf",
+        original_mime="application/pdf",
+        fulltext_origin="arxiv_pdf",
+        current_year=2026,
+    )
+    archive = kb.info.get_document_archive(ctx, ingested.source_id)
+    assert archive is not None
+    assert "Full markdown stored inside SQLite" in archive["full_markdown"]
+    assert archive["fulltext_origin"] == "arxiv_pdf"
+    assert archive["original_mime"] == "application/pdf"
+    assert archive["original_sha256"].startswith("sha256:")
+    assert Path(archive["original_abs_path"]).read_bytes() == fake_pdf
+
+
 def test_information_store_ingest_camel_ess_citations_and_vault(tmp_path: Path) -> None:
     kb = KnowledgeBase("proj_l4_store", tmp_path / "proj_l4_store")
     ctx_m0 = _ctx_m0()

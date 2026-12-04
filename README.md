@@ -16,6 +16,29 @@
 uv sync --extra dev
 cp .env.example .env  # 填写 P-LLM / Q-LLM 及可选 Embedding API 配置
 uv run pytest -q
+
+# 一键启动科研知识探索台 Web UI（内置开箱示例课题）
+uv run rsi ui --port 8765
+```
+
+### 本地 Embedding 服务（Ollama）
+
+`uv run rsi ui` 会**按需**拉起本地 Ollama 服务，退出时自动回收，不需要开机自启或手动
+`ollama serve`。相关逻辑在 `src/rsi/web/services.py`。
+
+- 只有 `RSI_EMBEDDING_BASE_URL` 指向本机（`127.0.0.1` / `localhost`）时才会托管；
+  指向远程服务时不做任何本地进程管理。
+- 服务启动失败时自动回退到内置零依赖向量器（效果下降，但不会报错退出）。
+- 想自己管理 Ollama（例如已经在别处常驻）时加 `--no-local-services`。
+- 只回收由本项目启动的进程（通过 `~/.cache/rsi/*.pid` 追踪），不会误杀你手动启动的 Ollama。
+- 默认 `OLLAMA_KEEP_ALIVE=5m`，模型空闲 5 分钟后自动卸载显存。
+
+原来的 systemd 用户单元已归档到 `scripts/systemd/`，默认不启用。如需恢复常驻：
+
+```bash
+cp scripts/systemd/*.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now ollama.service rsi-ui.service
 ```
 
 ## 命令行工具

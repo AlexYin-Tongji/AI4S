@@ -59,6 +59,68 @@ class CitationGraphConnector(ABC):
         raise NotImplementedError
 
 
+def _clean_url(url: Optional[str]) -> Optional[str]:
+    if not url or not isinstance(url, str):
+        return None
+    cleaned = url.strip().split("#", 1)[0].strip()
+    return cleaned or None
+
+
+def _extract_arxiv_id_from_url(url: Optional[str]) -> Optional[str]:
+    if not url or not isinstance(url, str):
+        return None
+    m = re.search(r"arxiv\.org/(?:abs|pdf|html)/([a-z\-]+/\d{7}|\d{4}\.\d{4,5}(?:v\d+)?)", url, re.IGNORECASE)
+    if not m:
+        return None
+    return m.group(1).removesuffix(".pdf")
+
+
+def _extract_doi_from_url(url: Optional[str]) -> Optional[str]:
+    if not url or not isinstance(url, str):
+        return None
+    cleaned = _clean_url(url) or ""
+    link = urlsplit(cleaned)
+    host = (link.hostname or "").lower()
+    if host in ("doi.org", "dx.doi.org"):
+        doi = unquote(link.path.lstrip("/"))
+        return doi if doi.startswith("10.") else None
+    if host.endswith("nature.com") and "/articles/" in link.path:
+        slug = link.path.split("/articles/", 1)[1].strip("/").removesuffix(".pdf")
+        if slug:
+            return f"10.1038/{slug}"
+    m = re.search(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", cleaned)
+    if m:
+        return m.group(1).rstrip(".,;)")
+    return None
+
+
+def _prioritize_candidate_urls(urls: Sequence[Optional[str]]) -> List[str]:
+    """Deduplicate and order full-text candidate URLs (repository/arXiv/PMC/PDF first)."""
+    deduped: List[str] = []
+    seen: set[str] = set()
+    for u in urls:
+        cu = _clean_url(u)
+        if not cu or not cu.startswith(("http://", "https://")) or cu in seen:
+            continue
+        seen.add(cu)
+        deduped.append(cu)
+
+    def _rank(u: str) -> tuple[int, int]:
+        low = u.lower()
+        if "arxiv.org/pdf/" in low or "arxiv.org/html/" in low:
+            return (0, 0)
+        if "europepmc.org" in low or "ncbi.nlm.nih.gov/pmc" in low or "pmc.ncbi.nlm.nih.gov" in low:
+            return (1, 0 if low.endswith(".pdf") else 1)
+        if any(repo in low for repo in ("zenodo.org", "hal.science", "osti.gov", "biorxiv.org", "medrxiv.org", "osf.io", "core.ac.uk")):
+            return (2, 0 if low.endswith(".pdf") else 1)
+        if low.endswith(".pdf") or "/pdf/" in low:
+            return (3, 0)
+        return (4, 0)
+
+    deduped.sort(key=_rank)
+    return deduped
+
+
 def _reconstruct_openalex_abstract(inv_index: Optional[Dict[str, List[int]]]) -> str:
     if not inv_index:
         return ""
@@ -75,9 +137,16 @@ class OpenAlexConnector(SearchConnector, CitationGraphConnector):
     name = "openalex"
     supported_kinds = frozenset({"academic", "preprint", "dataset"})
 
-    def __init__(self, mailto: str = "", timeout_seconds: float = 15.0) -> None:
+    def __init__(self, mailto: str = "", api_key: str = "", timeout_seconds: float = 15.0) -> None:
         self.mailto = mailto
+        self.api_key = api_key
         self.timeout_seconds = timeout_seconds
+
+    def _apply_auth_params(self, params: Dict[str, Any]) -> None:
+        if self.api_key:
+            params["api_key"] = self.api_key
+        if self.mailto:
+            params["mailto"] = self.mailto
 
     def _parse_items(self, items: Sequence[Dict[str, Any]], round_num: int) -> List[RawSearchHit]:
         hits: List[RawSearchHit] = []
@@ -106,6 +175,34 @@ class OpenAlexConnector(SearchConnector, CitationGraphConnector):
             year = item.get("publication_year")
             oa_block = item.get("open_access") or {}
             oa_url = oa_block.get("oa_url") if isinstance(oa_block, dict) else None
+
+            # Collect ALL legal OA locations (especially repository/arXiv/PMC PDFs) + extract arXiv ID
+            best_loc = item.get("best_oa_location") or {}
+            all_locs = [best_loc, *(item.get("locations") or [])]
+            cand_urls: List[Optional[str]] = []
+            arxiv_id: Optional[str] = None
+            if isinstance(ids_block, dict):
+                for id_val in ids_block.values():
+                    if isinstance(id_val, str) and not arxiv_id:
+                        arxiv_id = _extract_arxiv_id_from_url(id_val)
+            for loc in all_locs:
+                if not isinstance(loc, dict):
+                    continue
+                pdf_u = loc.get("pdf_url")
+                land_u = loc.get("landing_page_url")
+                if not arxiv_id:
+                    arxiv_id = _extract_arxiv_id_from_url(pdf_u) or _extract_arxiv_id_from_url(land_u)
+                if pdf_u:
+                    cand_urls.append(pdf_u)
+                elif loc.get("is_oa") and land_u:
+                    cand_urls.append(land_u)
+            if oa_url:
+                cand_urls.append(oa_url)
+            if arxiv_id:
+                cand_urls.append(f"https://arxiv.org/pdf/{arxiv_id}.pdf")
+            ordered_cands = _prioritize_candidate_urls(cand_urls)
+            best_oa_pdf = ordered_cands[0] if ordered_cands else _clean_url(oa_url)
+
             refs = [r for r in (item.get("referenced_works") or [])[:12] if isinstance(r, str)]
             hits.append(
                 RawSearchHit(
@@ -115,9 +212,11 @@ class OpenAlexConnector(SearchConnector, CitationGraphConnector):
                     pub_year=year,
                     venue=venue,
                     doi=doi,
+                    arxiv_id=arxiv_id,
                     pmcid=pmcid,
                     url=item.get("id"),
-                    oa_pdf_url=oa_url,
+                    oa_pdf_url=best_oa_pdf,
+                    candidate_urls=ordered_cands,
                     raw_text=f"Title: {title}\nVenue: {venue}\nYear: {year}\nAbstract: {abstract}",
                     citation_count=int(item.get("cited_by_count") or 0),
                     references_ids=refs,
@@ -147,13 +246,18 @@ class OpenAlexConnector(SearchConnector, CitationGraphConnector):
                 filter_parts.append("type:dataset")
         if filter_parts:
             params["filter"] = ",".join(filter_parts)
-        if self.mailto:
-            params["mailto"] = self.mailto
+        self._apply_auth_params(params)
+        data: Dict[str, Any] = {}
         try:
             async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                resp = await client.get("https://api.openalex.org/works", params=params)
-                resp.raise_for_status()
-                data = resp.json()
+                for attempt in range(2):
+                    resp = await client.get("https://api.openalex.org/works", params=params)
+                    if resp.status_code == 429 and attempt == 0:
+                        await asyncio.sleep(1.2)
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                    break
         except httpx.HTTPError as exc:
             raise RuntimeError(f"OpenAlex 请求失败（{type(exc).__name__}）") from exc
         return self._parse_items(data.get("results", []), round_num=round_num)
@@ -168,8 +272,7 @@ class OpenAlexConnector(SearchConnector, CitationGraphConnector):
             "filter": f"openalex:{'|'.join(clean_ids[: min(limit, 10)])}",
             "per-page": min(limit, 10),
         }
-        if self.mailto:
-            params["mailto"] = self.mailto
+        self._apply_auth_params(params)
         try:
             async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
                 resp = await client.get("https://api.openalex.org/works", params=params)
@@ -192,8 +295,7 @@ class OpenAlexConnector(SearchConnector, CitationGraphConnector):
             "sort": "cited_by_count:desc",
             "per-page": max(1, min(limit, 10)),
         }
-        if self.mailto:
-            params["mailto"] = self.mailto
+        self._apply_auth_params(params)
         try:
             async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
                 resp = await client.get("https://api.openalex.org/works", params=params)
@@ -225,11 +327,20 @@ class ArxivConnector(SearchConnector):
             "start": 0,
             "max_results": max(1, min(limit, 10)),
         }
+        xml_text = ""
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                resp = await client.get("https://export.arxiv.org/api/query", params=params)
-                resp.raise_for_status()
-                xml_text = resp.text
+            async with httpx.AsyncClient(
+                timeout=self.timeout_seconds,
+                headers={"User-Agent": "Scientific-RSI-L4/3.0"},
+            ) as client:
+                for attempt in range(2):
+                    resp = await client.get("https://export.arxiv.org/api/query", params=params)
+                    if resp.status_code in (429, 503) and attempt == 0:
+                        await asyncio.sleep(2.0)
+                        continue
+                    resp.raise_for_status()
+                    xml_text = resp.text
+                    break
         except httpx.HTTPError as exc:
             raise RuntimeError(f"arXiv 请求失败（{type(exc).__name__}）") from exc
 
@@ -307,17 +418,23 @@ class SemanticScholarConnector(SearchConnector):
             y2 = filters.year_to or ""
             params["year"] = f"{y1}-{y2}"
         headers = {"x-api-key": self.api_key} if self.api_key else {}
+        data: Dict[str, Any] = {}
         try:
             async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                resp = await client.get(
-                    "https://api.semanticscholar.org/graph/v1/paper/search",
-                    params=params,
-                    headers=headers,
-                )
-                if resp.status_code == 429:
-                    return []
-                resp.raise_for_status()
-                data = resp.json()
+                for attempt in range(2):
+                    resp = await client.get(
+                        "https://api.semanticscholar.org/graph/v1/paper/search",
+                        params=params,
+                        headers=headers,
+                    )
+                    if resp.status_code == 429:
+                        if attempt == 0:
+                            await asyncio.sleep(1.5)
+                            continue
+                        return []
+                    resp.raise_for_status()
+                    data = resp.json()
+                    break
         except httpx.HTTPError as exc:
             raise RuntimeError(f"Semantic Scholar 请求失败（{type(exc).__name__}）") from exc
 
@@ -328,6 +445,11 @@ class SemanticScholarConnector(SearchConnector):
                 continue
             ext = item.get("externalIds") or {}
             oa = (item.get("openAccessPdf") or {}).get("url") if isinstance(item.get("openAccessPdf"), dict) else None
+            arxiv_id = ext.get("ArXiv")
+            cands = _prioritize_candidate_urls([
+                oa,
+                f"https://arxiv.org/pdf/{arxiv_id}.pdf" if arxiv_id else None,
+            ])
             authors = [a.get("name", "") for a in (item.get("authors") or [])[:6] if a.get("name")]
             abstract = item.get("abstract") or ""
             venue = item.get("venue") or ""
@@ -340,10 +462,11 @@ class SemanticScholarConnector(SearchConnector):
                     pub_year=year,
                     venue=venue,
                     doi=ext.get("DOI"),
-                    arxiv_id=ext.get("ArXiv"),
+                    arxiv_id=arxiv_id,
                     pmcid=ext.get("PMCID"),
                     url=item.get("url"),
-                    oa_pdf_url=oa,
+                    oa_pdf_url=cands[0] if cands else oa,
+                    candidate_urls=cands,
                     raw_text=f"Title: {title}\nVenue: {venue}\nYear: {year}\nAbstract: {abstract}",
                     citation_count=int(item.get("citationCount") or 0),
                     is_dataset_candidate=("dataset" in title.lower()),
@@ -416,6 +539,14 @@ class EuropePMCConnector(SearchConnector):
                 if pmcid
                 else (f"https://doi.org/{doi}" if doi else None)
             )
+            ft_urls: List[Optional[str]] = []
+            ft_list = (item.get("fullTextUrlList") or {}).get("fullTextUrl") or []
+            for ft in ft_list:
+                if isinstance(ft, dict) and ft.get("url"):
+                    avail = str(ft.get("availabilityCode") or "").upper()
+                    if avail in ("OA", "F", ""):
+                        ft_urls.append(ft.get("url"))
+            ordered_ft = _prioritize_candidate_urls(ft_urls)
             hits.append(
                 RawSearchHit(
                     provider=self.name,
@@ -426,6 +557,8 @@ class EuropePMCConnector(SearchConnector):
                     doi=doi,
                     pmcid=pmcid,
                     url=url,
+                    oa_pdf_url=ordered_ft[0] if ordered_ft else None,
+                    candidate_urls=ordered_ft,
                     raw_text=f"Title: {title}\nVenue: {venue}\nYear: {year}\nAbstract: {abstract}",
                     citation_count=int(item.get("citedByCount") or 0),
                     is_dataset_candidate=("dataset" in title.lower()),
@@ -476,14 +609,21 @@ class TavilyConnector(SearchConnector):
             if not title:
                 continue
             content = item.get("content") or ""
+            clean_u = _clean_url(item.get("url"))
+            doi = _extract_doi_from_url(clean_u)
+            arxiv_id = _extract_arxiv_id_from_url(clean_u)
+            cands = _prioritize_candidate_urls([clean_u])
             hits.append(
                 RawSearchHit(
                     provider=self.name,
                     title=title,
                     pub_year=None,
                     venue="Web/Report",
-                    url=item.get("url"),
-                    raw_text=f"Title: {title}\nURL: {item.get('url')}\nSnippet: {content}",
+                    doi=doi,
+                    arxiv_id=arxiv_id,
+                    url=clean_u,
+                    candidate_urls=cands,
+                    raw_text=f"Title: {title}\nURL: {clean_u}\nSnippet: {content}",
                     is_dataset_candidate=("dataset" in title.lower()),
                     search_round=round_num,
                 )
@@ -602,6 +742,13 @@ class LLMNativeSearchConnector(SearchConnector):
             except (TypeError, ValueError):
                 pub_year = None
             snippet = str(item.get("snippet") or item.get("summary") or "")
+            clean_u = _clean_url(item.get("url"))
+            doi = item.get("doi") or _extract_doi_from_url(clean_u)
+            arxiv_id = item.get("arxiv_id") or _extract_arxiv_id_from_url(clean_u)
+            cands = _prioritize_candidate_urls([
+                f"https://arxiv.org/pdf/{arxiv_id}.pdf" if arxiv_id else None,
+                clean_u,
+            ])
             hits.append(
                 RawSearchHit(
                     provider=f"{self.name}:{self.preset.value}",
@@ -609,9 +756,10 @@ class LLMNativeSearchConnector(SearchConnector):
                     authors=list(item.get("authors") or []),
                     pub_year=pub_year,
                     venue=str(item.get("venue") or "Web/LLM-Search"),
-                    doi=item.get("doi"),
-                    arxiv_id=item.get("arxiv_id"),
-                    url=item.get("url"),
+                    doi=doi,
+                    arxiv_id=arxiv_id,
+                    url=clean_u,
+                    candidate_urls=cands,
                     raw_text=f"Title: {title}\nVenue: {item.get('venue', '')}\nYear: {pub_year}\nSnippet: {snippet}",
                     is_dataset_candidate=bool(item.get("is_dataset_candidate", False)),
                     search_round=round_num,
@@ -787,7 +935,7 @@ class MultiSourceRouter:
         local_paths: Optional[Sequence[Path]] = None,
     ) -> "MultiSourceRouter":
         connectors: List[SearchConnector] = [
-            OpenAlexConnector(mailto=settings.openalex_email),
+            OpenAlexConnector(mailto=settings.openalex_email, api_key=settings.openalex_api_key),
             ArxivConnector(),
             SemanticScholarConnector(api_key=settings.semantic_scholar_api_key),
             EuropePMCConnector(),

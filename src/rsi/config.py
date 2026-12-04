@@ -24,9 +24,10 @@ class RSISettings(BaseSettings):
         extra="ignore",
     )
 
-    # Storage & Verification
+    # Storage, PDF Parser & Verification
     data_dir: Path = Field(default=Path("data"))
     online_citation_verify: bool = True
+    pdf_parser_backend: str = Field(default="auto")  # auto | pymupdf4llm | docling | marker | pypdf
 
     # Privileged LLM (P-LLM)
     pllm_api_key: str = ""
@@ -52,16 +53,22 @@ class RSISettings(BaseSettings):
     embedding_base_url: str = ""
     embedding_model: str = "text-embedding-3-small"
     embedding_dim: int = Field(default=256, ge=32, le=4096)
-    embedding_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    embedding_timeout_seconds: float = Field(default=90.0, gt=0, allow_inf_nan=False)
 
     # L4 Deep Research defaults
-    l4_default_min_rounds: int = Field(default=2, ge=1, le=20)
-    l4_default_max_rounds: int = Field(default=5, ge=1, le=20)
-    l4_max_sources_total: int = Field(default=24, ge=1, le=200)
+    l4_default_min_rounds: int = Field(default=2, ge=1, le=100)
+    l4_default_max_rounds: int = Field(default=5, ge=1, le=1000)
+    l4_max_sources_total: int = Field(default=24, ge=1, le=5000)
 
-    # External Search Providers
+    # External Search & Full-Text Providers
     openalex_email: str = ""
+    openalex_api_key: str = ""
+    unpaywall_email: str = ""
     semantic_scholar_api_key: str = ""
+    core_api_key: str = ""
+    elsevier_api_key: str = ""
+    elsevier_insttoken: str = ""
+    springer_api_key: str = ""
     tavily_api_key: str = ""
 
     # Search-Enabled LLM Native Search Provider (treated as untrusted retrieval source)
